@@ -1137,3 +1137,179 @@ def test_setup_rejects_reserved_service_account_username(monkeypatch, tmp_path):
 
     assert response.status_code == 409
     assert response.get_json()["error"] == "reserved_username"
+
+
+_OCTOBOT_CATALOG = (
+    '[{"service_key": "octobot", "display_name": "OctoBot", '
+    '"description": "Trading engine operated by Gail.", "public_access_level": "none", '
+    '"dashboard_url": "https://octobot.neuralmimicry.ai", "metadata": {"category": "internal"}}]'
+)
+
+
+def _authz(client, query="", **kwargs):
+    return client.get("/api/authz/nginx" + query, **kwargs)
+
+
+def test_authz_nginx_without_requirement_admits_any_signed_in_identity(monkeypatch, tmp_path):
+    app = _build_app(monkeypatch, tmp_path, self_registration=True)
+    _setup_admin(app.test_client())
+
+    anonymous = _authz(app.test_client())
+    assert anonymous.status_code == 401
+    assert anonymous.headers["Cache-Control"] == "no-store"
+
+    newcomer = app.test_client()
+    registered = newcomer.post(
+        "/api/register",
+        json={
+            "username": "mallory",
+            "email": "mallory@example.com",
+            "password": "Mallory password 123!",
+            "confirm": "Mallory password 123!",
+        },
+    )
+    assert registered.status_code == 201
+
+    allowed = _authz(newcomer)
+    assert allowed.status_code == 204
+    assert allowed.headers["X-Auth-Request-User"] == "mallory"
+    assert allowed.headers["Cache-Control"] == "no-store"
+
+
+def test_authz_nginx_service_level_requirement_denies_self_registered_accounts(monkeypatch, tmp_path):
+    monkeypatch.setenv("CUSTOMERS_BOOTSTRAP_SERVICE_CATALOG", _OCTOBOT_CATALOG)
+    app = _build_app(monkeypatch, tmp_path, self_registration=True)
+    admin_client = app.test_client()
+    _setup_admin(admin_client)
+    control = "?service=octobot&level=control"
+
+    assert _authz(app.test_client(), control).status_code == 401
+
+    newcomer = app.test_client()
+    registered = newcomer.post(
+        "/api/register",
+        json={
+            "username": "mallory",
+            "email": "mallory@example.com",
+            "password": "Mallory password 123!",
+            "confirm": "Mallory password 123!",
+        },
+    )
+    assert registered.status_code == 201
+    denied = _authz(newcomer, control)
+    assert denied.status_code == 403
+    assert denied.headers["Cache-Control"] == "no-store"
+    assert "X-Auth-Request-User" not in denied.headers
+    # The plain check this ingress used before still admits the same account.
+    assert _authz(newcomer).status_code == 204
+
+    allowed = _authz(admin_client, control)
+    assert allowed.status_code == 204
+    assert allowed.headers["X-Auth-Request-User"] == "alice"
+
+
+def test_authz_nginx_service_level_requirement_honours_group_grants(monkeypatch, tmp_path):
+    monkeypatch.setenv("CUSTOMERS_BOOTSTRAP_SERVICE_CATALOG", _OCTOBOT_CATALOG)
+    app = _build_app(monkeypatch, tmp_path)
+    admin_client = app.test_client()
+    _setup_admin(admin_client)
+    _admin_create_user(admin_client, "trader", "Trader password 123!")
+    _create_group(admin_client, "octobot-viewers")
+    _grant_group_service(admin_client, "octobot-viewers", "octobot", "observe")
+    _add_group_member(admin_client, "octobot-viewers", "trader")
+
+    trader = app.test_client()
+    assert _login(trader, "trader", "Trader password 123!").status_code == 200
+    assert _authz(trader, "?service=octobot&level=observe").status_code == 204
+    assert _authz(trader, "?service=octobot&level=request").status_code == 204
+    assert _authz(trader, "?service=octobot&level=use").status_code == 403
+    assert _authz(trader, "?service=octobot&level=control").status_code == 403
+    # Without a level the requirement is "use".
+    assert _authz(trader, "?service=octobot").status_code == 403
+    assert _authz(trader, "?service=refiner").status_code == 204
+
+    _grant_group_service(admin_client, "octobot-viewers", "octobot", "control")
+    assert _authz(trader, "?service=octobot&level=control").status_code == 204
+    assert _authz(trader, "?service=OctoBot&level=CONTROL").status_code == 204
+
+
+def test_authz_nginx_unknown_service_denies_even_admins(monkeypatch, tmp_path):
+    app = _build_app(monkeypatch, tmp_path)
+    admin_client = app.test_client()
+    _setup_admin(admin_client)
+
+    assert _authz(admin_client, "?service=octobot&level=control").status_code == 403
+    assert _authz(admin_client, "?service=refiner&level=control").status_code == 204
+
+
+def test_authz_nginx_malformed_requirement_fails_closed(monkeypatch, tmp_path):
+    app = _build_app(monkeypatch, tmp_path)
+    admin_client = app.test_client()
+    _setup_admin(admin_client)
+
+    for query in (
+        "?level=control",
+        "?service=",
+        "?service=refiner&level=",
+        "?service=refiner&level=none",
+        "?service=refiner&level=owner",
+        "?service=../refiner&level=use",
+        "?service=refiner&service=billing&level=use",
+        "?service=refiner&level=use&level=control",
+    ):
+        response = _authz(admin_client, query)
+        assert response.status_code == 400, query
+        assert response.headers["Cache-Control"] == "no-store"
+        anonymous = _authz(app.test_client(), query)
+        assert anonymous.status_code == 400, query
+
+
+def test_authz_nginx_requirement_applies_to_service_account_tokens(monkeypatch, tmp_path):
+    monkeypatch.setenv("CUSTOMERS_BOOTSTRAP_SERVICE_CATALOG", _OCTOBOT_CATALOG)
+    app = _build_app(monkeypatch, tmp_path)
+    admin_client = app.test_client()
+    _setup_admin(admin_client)
+    _create_group(admin_client, "partners", parent_key="admin")
+    _grant_group_service(admin_client, "partners", "tracey", "observe")
+    created = admin_client.post(
+        "/api/service-accounts",
+        json={
+            "service_account_id": "tracey-sync",
+            "display_name": "Tracey Sync",
+            "service_key": "tracey",
+            "group_keys": ["partners"],
+            "issue_token": True,
+            "token_label": "authz-test",
+        },
+    )
+    assert created.status_code == 201
+    bearer = {"Authorization": f"Bearer {created.get_json()['access_token']}"}
+
+    assert _authz(app.test_client(), "?service=tracey&level=observe", headers=bearer).status_code == 204
+    assert _authz(app.test_client(), "?service=tracey&level=use", headers=bearer).status_code == 403
+    assert _authz(app.test_client(), "?service=octobot&level=control", headers=bearer).status_code == 403
+
+
+def test_authz_nginx_requirement_denies_accounts_awaiting_password_change(monkeypatch, tmp_path):
+    app = _build_app(monkeypatch, tmp_path)
+    admin_client = app.test_client()
+    _setup_admin(admin_client)
+    created = admin_client.post(
+        "/api/users",
+        json={
+            "username": "pending",
+            "password": "Pending password 123!",
+            "confirm": "Pending password 123!",
+            "role": "admin",
+            "email": "pending@example.com",
+        },
+    )
+    assert created.status_code == 201
+    pending = app.test_client()
+    login = _login(pending, "pending", "Pending password 123!")
+    assert login.get_json()["requires_password_change"] is True
+
+    # The before-request password-change guard already answers 403 here, and the
+    # identity payload also zeroes service_access, so both layers keep this closed.
+    assert _authz(pending, "?service=refiner&level=use").status_code == 403
+    assert _authz(pending).status_code == 403

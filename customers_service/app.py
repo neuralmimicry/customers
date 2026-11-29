@@ -33,6 +33,7 @@ from flask import (
 from .authorization import (
     GROUP_MEMBERSHIP_ROLE_MANAGER,
     SERVICE_ACCESS_NONE,
+    SERVICE_ACCESS_USE,
     manageable_group_keys_for_user,
     normalize_group_key,
     normalize_group_membership_role,
@@ -1787,6 +1788,46 @@ def _current_user() -> Optional[str]:
     return user or None
 
 
+_AUTHZ_NGINX_INVALID = object()
+
+
+def _authz_nginx_requirement() -> Any:
+    """Parse the optional ``service``/``level`` requirement of an nginx auth subrequest.
+
+    Returns ``None`` when the ingress asks only for a signed-in identity,
+    ``(service_key, level)`` when it names a service, and
+    ``_AUTHZ_NGINX_INVALID`` for anything malformed. A malformed requirement
+    must never fall back to "any signed-in identity", so callers deny it.
+    """
+    services = request.args.getlist("service")
+    levels = request.args.getlist("level")
+    if not services and not levels:
+        return None
+    if len(services) != 1 or len(levels) > 1:
+        return _AUTHZ_NGINX_INVALID
+    raw_level = levels[0] if levels else SERVICE_ACCESS_USE
+    if not str(raw_level).strip():
+        return _AUTHZ_NGINX_INVALID
+    try:
+        service_key = normalize_service_key(services[0])
+        level = normalize_service_access_level(raw_level)
+    except ValueError:
+        return _AUTHZ_NGINX_INVALID
+    if level == SERVICE_ACCESS_NONE:
+        return _AUTHZ_NGINX_INVALID
+    return service_key, level
+
+
+def _identity_service_access_level(identity: Dict[str, Any], service_key: str) -> str:
+    service_access = identity.get("service_access")
+    if not isinstance(service_access, dict):
+        return SERVICE_ACCESS_NONE
+    entry = service_access.get(service_key)
+    if not isinstance(entry, dict):
+        return SERVICE_ACCESS_NONE
+    return str(entry.get("access_level") or SERVICE_ACCESS_NONE)
+
+
 def _current_session_user() -> Optional[str]:
     """Return the browser-authenticated user for profile management routes.
 
@@ -2574,11 +2615,31 @@ def create_app() -> Flask:
 
     @app.route("/api/authz/nginx")
     def api_authz_nginx() -> Response:
+        """Answer an ingress-nginx ``auth-url`` subrequest.
+
+        Without query parameters any signed-in identity passes. With
+        ``?service=<key>[&level=<level>]`` (level defaults to ``use``) the
+        identity's resolved service_access must hold that level or higher for
+        that service, otherwise the answer is 403. Malformed requirements get
+        400, so a typo in an ingress annotation denies instead of widening.
+        """
+        requirement = _authz_nginx_requirement()
+        if requirement is _AUTHZ_NGINX_INVALID:
+            response = make_response("", 400)
+            response.headers["Cache-Control"] = "no-store"
+            return response
         identity = _current_request_identity()
         if not identity:
             response = make_response("", 401)
             response.headers["Cache-Control"] = "no-store"
             return response
+        if requirement is not None:
+            service_key, required_level = requirement
+            held_level = _identity_service_access_level(identity, service_key)
+            if not service_access_at_least(held_level, required_level):
+                response = make_response("", 403)
+                response.headers["Cache-Control"] = "no-store"
+                return response
         response = make_response("", 204)
         response.headers["Cache-Control"] = "no-store"
         user = str(identity.get("user") or "").strip()
