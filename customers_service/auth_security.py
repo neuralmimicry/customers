@@ -7,7 +7,7 @@ import uuid
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pyotp
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from webauthn import (
     generate_authentication_options,
     generate_registration_options,
@@ -38,8 +38,75 @@ def b64url_decode(value: str) -> bytes:
 
 
 def _fernet(secret_key: str) -> Fernet:
+    """Legacy TOTP key: a Fernet key derived from the session-signing secret."""
     digest = hashlib.sha256((secret_key or "").encode("utf-8")).digest()
     return Fernet(base64.urlsafe_b64encode(digest))
+
+
+class MfaSecretCipher:
+    """Encrypts TOTP secrets at rest with a key ring that can be rotated (IDPAY-G08).
+
+    TOTP secrets used to be encrypted only under a key derived from
+    ``CUSTOMERS_SECRET_KEY``, the session-signing key. Rotating that key, or a
+    replica configured with a different one, made every secret undecryptable,
+    and the code then treated TOTP as switched off, so sign-in fell back to the
+    password alone.
+
+    The ring is ``CUSTOMERS_MFA_ENCRYPTION_KEY`` (comma-separated Fernet keys,
+    primary first), then keys derived from ``CUSTOMERS_MFA_LEGACY_SECRET_KEYS``,
+    then the key derived from the current ``CUSTOMERS_SECRET_KEY``. New secrets
+    are always written under the first key in the ring. A secret read under any
+    other key is flagged ``needs_rekey`` so the caller can re-encrypt it lazily.
+    """
+
+    def __init__(
+        self,
+        *,
+        mfa_keys: Sequence[str] = (),
+        legacy_secret_keys: Sequence[str] = (),
+        secret_key: str = "",
+    ) -> None:
+        ring: List[Fernet] = []
+        for raw in mfa_keys or ():
+            cleaned = str(raw or "").strip()
+            if not cleaned:
+                continue
+            try:
+                ring.append(Fernet(cleaned.encode("utf-8")))
+            except (ValueError, TypeError) as exc:
+                # A bad primary key would encrypt new secrets under something an
+                # operator cannot reproduce; refuse to start instead.
+                raise RuntimeError(
+                    "CUSTOMERS_MFA_ENCRYPTION_KEY must hold url-safe base64 Fernet keys "
+                    "(generate one with cryptography.fernet.Fernet.generate_key())."
+                ) from exc
+        for raw in legacy_secret_keys or ():
+            cleaned = str(raw or "").strip()
+            if cleaned:
+                ring.append(_fernet(cleaned))
+        ring.append(_fernet(secret_key))
+        self._ring = ring
+        self._primary = ring[0]
+        self._multi = MultiFernet(ring)
+        self.has_dedicated_key = bool([item for item in (mfa_keys or ()) if str(item or "").strip()])
+
+    def encrypt(self, plaintext: str) -> str:
+        return self._primary.encrypt(plaintext.encode("utf-8")).decode("utf-8")
+
+    def decrypt(self, ciphertext: str) -> Tuple[str, bool]:
+        """Return ``(plaintext, needs_rekey)``; raise ``InvalidToken`` when no key fits."""
+        token = ciphertext.encode("utf-8")
+        try:
+            return self._primary.decrypt(token).decode("utf-8"), False
+        except InvalidToken:
+            pass
+        if len(self._ring) == 1:
+            raise InvalidToken()
+        return MultiFernet(self._ring[1:]).decrypt(token).decode("utf-8"), True
+
+
+def _cipher(cipher: Optional[MfaSecretCipher], secret_key: str) -> MfaSecretCipher:
+    return cipher if cipher is not None else MfaSecretCipher(secret_key=secret_key)
 
 
 def _clean_string(value: Any) -> Optional[str]:
@@ -77,22 +144,37 @@ def _credential_device_type(value: Any) -> Optional[str]:
     return _clean_string(value)
 
 
-def security_state_from_metadata(metadata: Optional[Mapping[str, Any]], *, secret_key: str) -> Dict[str, Any]:
-    """Return a normalised internal security state for a user metadata record."""
+def security_state_from_metadata(
+    metadata: Optional[Mapping[str, Any]],
+    *,
+    secret_key: str = "",
+    cipher: Optional[MfaSecretCipher] = None,
+) -> Dict[str, Any]:
+    """Return a normalised internal security state for a user metadata record.
+
+    An enabled TOTP secret that no key in the ring can decrypt stays
+    ``enabled`` and is flagged ``secret_unreadable``, so sign-in fails closed
+    instead of silently dropping the second factor. Its ciphertext is carried
+    through so that writing the state back does not destroy it.
+    """
     source = dict(metadata or {})
     raw_security = source.get(SECURITY_METADATA_KEY)
     raw_security = dict(raw_security) if isinstance(raw_security, Mapping) else {}
+    ring = _cipher(cipher, secret_key)
 
     raw_totp = raw_security.get("totp")
     raw_totp = dict(raw_totp) if isinstance(raw_totp, Mapping) else {}
     encrypted_secret = _clean_string(raw_totp.get("secret"))
     secret = None
+    needs_rekey = False
+    unreadable = False
     if encrypted_secret:
         try:
-            secret = _fernet(secret_key).decrypt(encrypted_secret.encode("utf-8")).decode("utf-8")
+            secret, needs_rekey = ring.decrypt(encrypted_secret)
         except (InvalidToken, ValueError, TypeError):
             secret = None
-    totp_enabled = _clean_bool(raw_totp.get("enabled")) and bool(secret)
+            unreadable = True
+    totp_enabled = _clean_bool(raw_totp.get("enabled")) and bool(encrypted_secret)
 
     raw_passkeys = raw_security.get("passkeys")
     raw_passkeys = dict(raw_passkeys) if isinstance(raw_passkeys, Mapping) else {}
@@ -123,13 +205,19 @@ def security_state_from_metadata(metadata: Optional[Mapping[str, Any]], *, secre
         )
     passkeys.sort(key=lambda item: (str(item.get("created_at") or ""), str(item.get("credential_id") or "")))
 
+    totp_state: Dict[str, Any] = {
+        "enabled": totp_enabled,
+        "secret": secret,
+        "enabled_at": _clean_string(raw_totp.get("enabled_at")),
+        "last_verified_at": _clean_string(raw_totp.get("last_verified_at")),
+    }
+    if totp_enabled and unreadable:
+        totp_state["secret_unreadable"] = True
+        totp_state["secret_ciphertext"] = encrypted_secret
+    if totp_enabled and needs_rekey:
+        totp_state["needs_rekey"] = True
     return {
-        "totp": {
-            "enabled": totp_enabled,
-            "secret": secret,
-            "enabled_at": _clean_string(raw_totp.get("enabled_at")),
-            "last_verified_at": _clean_string(raw_totp.get("last_verified_at")),
-        },
+        "totp": totp_state,
         "passkeys": {
             "user_id": _clean_string(raw_passkeys.get("user_id")),
             "credentials": passkeys,
@@ -141,24 +229,34 @@ def metadata_with_security_state(
     metadata: Optional[Mapping[str, Any]],
     security_state: Mapping[str, Any],
     *,
-    secret_key: str,
+    secret_key: str = "",
+    cipher: Optional[MfaSecretCipher] = None,
 ) -> Dict[str, Any]:
-    """Persist a normalised security state back into user metadata."""
+    """Persist a normalised security state back into user metadata.
+
+    Secrets are always written under the primary key of the ring. An enabled
+    secret that could not be decrypted on read is written back unchanged, so an
+    unrelated update (for example a new passkey) cannot erase it.
+    """
     updated = dict(metadata or {})
     state = dict(security_state or {})
+    ring = _cipher(cipher, secret_key)
 
     raw_totp = state.get("totp")
     raw_totp = dict(raw_totp) if isinstance(raw_totp, Mapping) else {}
     secret = _clean_string(raw_totp.get("secret"))
+    preserved_ciphertext = None
+    if not secret and _clean_bool(raw_totp.get("secret_unreadable")):
+        preserved_ciphertext = _clean_string(raw_totp.get("secret_ciphertext"))
     totp_payload = {
-        "enabled": _clean_bool(raw_totp.get("enabled")) and bool(secret),
+        "enabled": _clean_bool(raw_totp.get("enabled")) and bool(secret or preserved_ciphertext),
         "enabled_at": _clean_string(raw_totp.get("enabled_at")),
         "last_verified_at": _clean_string(raw_totp.get("last_verified_at")),
     }
     if secret:
-        totp_payload["secret"] = _fernet(secret_key).encrypt(secret.encode("utf-8")).decode("utf-8")
+        totp_payload["secret"] = ring.encrypt(secret)
     else:
-        totp_payload["secret"] = None
+        totp_payload["secret"] = preserved_ciphertext
 
     raw_passkeys = state.get("passkeys")
     raw_passkeys = dict(raw_passkeys) if isinstance(raw_passkeys, Mapping) else {}
