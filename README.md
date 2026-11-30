@@ -117,6 +117,15 @@ They:
 
 Service accounts do not inherit the built-in `user` group or any human fallback grants.
 
+Internal service identities are reserved:
+
+- A service account is trusted as an internal actor on `/api/internal/*` routes only when it carries the explicit `internal_service: true` claim **and** its `service_key` names one of `CUSTOMERS_APP_TOKENS`. The name alone is never trusted, and Billing applies the same rule.
+- Only platform admins can set `internal_service` (`POST /api/service-accounts` with `"internal_service": true`). A non-admin who sends it gets `403`.
+- Only platform admins can bind a service account to a reserved internal `service_key`: the app-token names plus `CUSTOMERS_RESERVED_SERVICE_KEYS`. A delegated manager gets `403 reserved_service_key`.
+- Internal service accounts can be managed (tokens issued, disabled, re-enabled) only by platform admins.
+- Accounts declared in `CUSTOMERS_BOOTSTRAP_SERVICE_ACCOUNTS` are operator-controlled, so they are internal by default. Add `"internal_service": false` to an entry to opt out.
+- `/api/session` for a service-account token includes `internal_service` (boolean).
+
 Service access is managed through a service catalog plus group-scoped grants.
 Each service has a public visibility level:
 
@@ -246,6 +255,38 @@ The token-ledger tables remain present because the original shared store schema 
 For pod-local fallback state and any file-backed development mode, the Continuum role also provisions an NFS-backed PVC on the `continuum-shared` storage class with `ReadWriteMany`.
 That avoids tying stateful failover behavior to a single node-local filesystem.
 
+## Session and sign-in security
+
+**Browser sessions are revocable.** Every sign-in creates a `session` record in `nm_auth_tokens` (or `auth_tokens.json` on the file store). The signed cookie carries that record's token, and every request checks that the record is still active and belongs to the cookie's user.
+
+- **Logout** revokes the record, so a copied cookie stops working.
+- **Self-service password change** revokes every other browser session and every login-issued bearer token. The browser that made the change stays signed in and receives a new access token.
+- **Admin password reset** revokes all of the user's sessions, login-issued bearer tokens and orchestrator (AARNN client) tokens. It is the recovery path for a compromised account.
+- **Not revoked:**
+  - Orchestrator tokens survive a self-service change. They are durable credentials the user manages on the account page.
+  - Operator-declared bootstrap tokens are never revoked by a password change.
+- **Session records are not bearer tokens.** They are rejected in `Authorization` headers.
+- **Lifetime:** the record and the cookie signature share `CUSTOMERS_SESSION_TTL` (default 31 days).
+
+**Sign-in throttling and client addresses.**
+
+- `X-Forwarded-For` is believed only when the TCP peer is listed in `CUSTOMERS_TRUSTED_PROXIES`. The header is then read from the right, skipping trusted hops. With no proxies configured the header is ignored, and the TCP peer is the client address, both for throttling and for the `remote_addr` written to nmchain.
+- Failed password and TOTP checks are limited in two ways:
+  - per account and client address, by `CUSTOMERS_LOGIN_MAX_ATTEMPTS` (default 6);
+  - per account whatever the address, by `CUSTOMERS_LOGIN_ACCOUNT_MAX_ATTEMPTS` (default 20).
+  - Both use the window `CUSTOMERS_LOGIN_WINDOW_SEC` (default 600 s).
+  - The per-account limit means an attacker can lock an account out for one window. That is the accepted trade-off against unlimited guessing.
+- A pending TOTP sign-in accepts `CUSTOMERS_TOTP_CHALLENGE_MAX_ATTEMPTS` wrong codes (default 5) and is then discarded. Replaying the pending-challenge cookie does not restore the allowance, because the count is kept server-side against a random challenge id.
+- **Known limit:** the counters are per process. With N replicas the effective limits are N times the configured values. A shared counter store (Postgres or Redis) is follow-up work.
+
+**TOTP secrets at rest.**
+
+- TOTP secrets are encrypted with the key ring from `CUSTOMERS_MFA_ENCRYPTION_KEY`: comma-separated Fernet keys, primary first.
+- The ring also holds keys derived from `CUSTOMERS_MFA_LEGACY_SECRET_KEYS` and from the current `CUSTOMERS_SECRET_KEY`. Those decrypt enrolments made before the dedicated key existed. A secret read under a non-primary key is re-encrypted under the primary key on the user's next successful TOTP sign-in.
+- **Sign-in fails closed.** If an enabled secret cannot be decrypted, sign-in returns `503 mfa_unavailable`, and the error is logged with the user name. The password alone is never enough.
+- An unreadable secret is preserved, never erased, so restoring the key restores the factor.
+- An invalid `CUSTOMERS_MFA_ENCRYPTION_KEY` stops the service at start-up.
+
 ## Auditing with nmchain
 
 When `CUSTOMERS_CHAIN_API_BASE` and `CUSTOMERS_CHAIN_API_TOKEN` are set, Customers writes:
@@ -284,6 +325,15 @@ Core runtime variables:
 - `CUSTOMERS_ENFORCE_HTTPS`
 - `CUSTOMERS_CORS_ORIGINS`
 - `CUSTOMERS_STATE_DIR`
+- `CUSTOMERS_SESSION_TTL`: browser session lifetime in seconds (default `2678400`, 31 days)
+- `CUSTOMERS_TRUSTED_PROXIES`: comma-separated CIDRs of every proxy hop that appends `X-Forwarded-For`, such as the ingress pod network and vega's address as the ingress sees it. Empty means ignore the header.
+- `CUSTOMERS_LOGIN_MAX_ATTEMPTS`: failed checks per account and client address (default `6`)
+- `CUSTOMERS_LOGIN_ACCOUNT_MAX_ATTEMPTS`: failed checks per account across all addresses (default `20`)
+- `CUSTOMERS_LOGIN_WINDOW_SEC`: throttle window in seconds (default `600`)
+- `CUSTOMERS_TOTP_CHALLENGE_MAX_ATTEMPTS`: wrong codes per pending TOTP sign-in (default `5`)
+- `CUSTOMERS_MFA_ENCRYPTION_KEY`: comma-separated Fernet keys for TOTP secrets, primary first. Generate one with `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`.
+- `CUSTOMERS_MFA_LEGACY_SECRET_KEYS`: previous `CUSTOMERS_SECRET_KEY` values, decrypt-only, for enrolments made before the dedicated key
+- `CUSTOMERS_RESERVED_SERVICE_KEYS`: service keys only admins may bind service accounts to (default `refiner,billing,customers,nmchain,aarnn,conductor,continuum,gail,tracey`, plus the app-token names)
 
 Database configuration:
 
@@ -355,6 +405,16 @@ Health check:
 curl http://127.0.0.1:5010/api/health
 ```
 
+Tests run against the file store by default. To run the same suite against PostgreSQL, start a disposable database. Every test wipes its `public` schema:
+
+```bash
+pytest -q
+podman run --rm -d --name customers-test-pg -e POSTGRES_PASSWORD=test \
+  -p 127.0.0.1:55432:5432 docker.io/library/postgres:17-alpine -c fsync=off
+CUSTOMERS_TEST_POSTGRES_DSN=postgresql://postgres:test@127.0.0.1:55432/postgres pytest -q
+podman stop customers-test-pg
+```
+
 ## Container build
 
 ```bash
@@ -379,6 +439,28 @@ Deployment defaults assume:
 - Customers bootstraps managed backend service accounts and writes their bearer tokens under `.secrets/customers/<inventory-host>/<service>_access_token`
 - Customers uses its own Customers-issued service-account token for nmchain by default
 - persistent NFS-backed state PVC for local-store fallback and SSO artifacts
+
+## Upgrade notes: identity trust and session revocation
+
+This release fixes IDPAY-G03, G05, G06, G07 and G08 from the 2026-11-29 estate audit. Before and after deploying:
+
+1. **Deploy Customers before Billing's matching change.** Billing trusts a service-account token only when `/api/session` reports `internal_service: true`, and older Customers images do not send that field.
+   - After deploying Customers, check that each internal service token resolves with `internal_service: true` before rolling out Billing:
+
+     ```bash
+     curl -s -H "Authorization: Bearer $TOKEN" http://customers.customers.svc.cluster.local:5010/api/session
+     ```
+2. **The PostgreSQL migration runs automatically.** On start-up the service runs `ALTER TABLE nm_service_accounts ADD COLUMN IF NOT EXISTS internal_service BOOLEAN NOT NULL DEFAULT FALSE`.
+   - Accounts in `CUSTOMERS_BOOTSTRAP_SERVICE_ACCOUNTS` are marked internal on the same start.
+   - Service accounts that an admin created through the API stay `internal_service: false`. If one of them must keep calling internal routes, recreate it as an admin with `"internal_service": true`.
+3. **Users sign in again once.** Cookies issued before this release carry no server-side session id and are rejected. Bearer access tokens and orchestrator tokens are not affected.
+4. **Set `CUSTOMERS_TRUSTED_PROXIES`** to the proxy hops in front of Customers: the ingress-nginx pod CIDR, and vega if the ingress appends its address. Until it is set, every request appears to come from the ingress pod. Per-address throttling then behaves as per account, which is safe but coarse.
+5. **Set `CUSTOMERS_MFA_ENCRYPTION_KEY`** to a new Fernet key, generated and stored as a secret. Existing enrolments keep working through the legacy key and move to the new key as users sign in.
+   - Before rotating `CUSTOMERS_SECRET_KEY`, add its old value to `CUSTOMERS_MFA_LEGACY_SECRET_KEYS`. Otherwise users who have not signed in since the MFA key was set will get `mfa_unavailable`.
+6. **Bootstrap no longer re-enables anything:**
+   - A service account disabled through the API stays disabled across restarts. Re-enable it with `POST /api/service-accounts/<id>/disable` and `{"disabled": false}`.
+   - A revoked bootstrap token value stays revoked. Rotate a bootstrap token by changing its value.
+   - On the file store, bootstrap changes (display name, groups, flags) now apply on every start, as they do on PostgreSQL. Before this release the file store skipped them after the first boot.
 
 ## Interoperability contract
 
