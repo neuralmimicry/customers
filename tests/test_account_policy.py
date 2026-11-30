@@ -82,9 +82,8 @@ def test_mfa_cannot_be_disabled_without_current_code(monkeypatch, tmp_path):
 
 
 def test_mfa_guessing_is_throttled(monkeypatch, tmp_path):
-    import customers_service.app as module
-    module._LOGIN_ATTEMPTS.clear()
-    monkeypatch.setattr(module, "LOGIN_MAX_ATTEMPTS", 3)
+    # Throttle state is per app instance, configured through the environment.
+    monkeypatch.setenv("CUSTOMERS_LOGIN_MAX_ATTEMPTS", "3")
     app = _build_app(monkeypatch, tmp_path)
     client = app.test_client()
     _setup_admin(client, username="mfatest")
@@ -98,7 +97,6 @@ def test_mfa_guessing_is_throttled(monkeypatch, tmp_path):
         assert client.post('/api/login/mfa/totp', json={"code": "invalid"}).status_code == 401
     assert client.post('/api/login/mfa/totp', json={"code": pyotp.TOTP(secret).now()}).status_code == 429
     assert _login(client, "mfatest", "Correct horse battery staple 12!").status_code == 429
-    module._LOGIN_ATTEMPTS.clear()
 
 
 def test_minimum_length_cannot_be_configured_below_twelve(monkeypatch, tmp_path):

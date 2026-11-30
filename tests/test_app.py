@@ -1028,11 +1028,24 @@ def test_service_account_creation_respects_delegated_group_scope(monkeypatch, tm
     _create_group(admin_client, "ops-team", parent_key="ops")
     _create_group(admin_client, "sales", parent_key="admin")
     _add_group_member(admin_client, "ops", "bob", membership_role="manager")
-    _grant_group_service(admin_client, "ops", "continuum", "observe")
-    _grant_group_service(admin_client, "sales", "continuum", "observe")
+    _grant_group_service(admin_client, "ops", "webots", "observe")
+    _grant_group_service(admin_client, "sales", "webots", "observe")
 
     bob_client = app.test_client()
     assert _login(bob_client, "bob", "Bob password 123!").status_code == 200
+
+    # Internal platform service keys (continuum here) are reserved for admins.
+    reserved_response = bob_client.post(
+        "/api/service-accounts",
+        json={
+            "service_account_id": "ops-continuum",
+            "group_keys": ["ops-team"],
+            "service_key": "continuum",
+            "issue_token": False,
+        },
+    )
+    assert reserved_response.status_code == 403
+    assert reserved_response.get_json()["error"] == "reserved_service_key"
 
     allowed_response = bob_client.post(
         "/api/service-accounts",
@@ -1040,7 +1053,7 @@ def test_service_account_creation_respects_delegated_group_scope(monkeypatch, tm
             "service_account_id": "ops-bot",
             "display_name": "Ops Bot",
             "group_keys": ["ops-team"],
-            "service_key": "continuum",
+            "service_key": "webots",
             "issue_token": False,
         },
     )
@@ -1048,6 +1061,7 @@ def test_service_account_creation_respects_delegated_group_scope(monkeypatch, tm
     allowed_payload = allowed_response.get_json()
     assert allowed_payload["service_account"]["groups"] == ["ops-team"]
     assert allowed_payload["service_account"]["can_manage"] is True
+    assert allowed_payload["service_account"]["internal_service"] is False
 
     forbidden_response = bob_client.post(
         "/api/service-accounts",
@@ -1055,7 +1069,7 @@ def test_service_account_creation_respects_delegated_group_scope(monkeypatch, tm
             "service_account_id": "sales-bot",
             "display_name": "Sales Bot",
             "group_keys": ["sales"],
-            "service_key": "continuum",
+            "service_key": "webots",
             "issue_token": False,
         },
     )
@@ -1068,6 +1082,24 @@ def test_internal_routes_accept_trusted_service_account_tokens(monkeypatch, tmp_
     admin_client = app.test_client()
     _setup_admin(admin_client)
 
+    # The service key alone is not trust: an admin-created account without the
+    # explicit internal_service claim is refused on internal routes (G03).
+    unflagged = admin_client.post(
+        "/api/service-accounts",
+        json={
+            "service_account_id": "billing-unflagged",
+            "service_key": "billing",
+            "group_keys": ["admin"],
+            "issue_token": True,
+        },
+    )
+    assert unflagged.status_code == 201
+    assert unflagged.get_json()["service_account"]["internal_service"] is False
+    assert app.test_client().get(
+        "/api/internal/users/alice",
+        headers={"Authorization": f"Bearer {unflagged.get_json()['access_token']}"},
+    ).status_code == 403
+
     create_response = admin_client.post(
         "/api/service-accounts",
         json={
@@ -1075,11 +1107,17 @@ def test_internal_routes_accept_trusted_service_account_tokens(monkeypatch, tmp_
             "display_name": "Billing Sync",
             "service_key": "billing",
             "group_keys": ["admin"],
+            "internal_service": True,
             "issue_token": True,
         },
     )
     assert create_response.status_code == 201
     trusted_token = create_response.get_json()["access_token"]
+    session_payload = app.test_client().get(
+        "/api/session", headers={"Authorization": f"Bearer {trusted_token}"}
+    ).get_json()
+    assert session_payload["internal_service"] is True
+    assert session_payload["service_key"] == "billing"
 
     user_response = app.test_client().get(
         "/api/internal/users/alice",
@@ -1103,6 +1141,7 @@ def test_internal_routes_accept_trusted_service_account_tokens(monkeypatch, tmp_
             "display_name": "Tracey Sync",
             "service_key": "tracey",
             "group_keys": ["admin"],
+            "internal_service": True,
             "issue_token": True,
         },
     )
