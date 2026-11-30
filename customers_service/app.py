@@ -45,6 +45,7 @@ from .authorization import (
     visible_group_keys_for_user,
 )
 from .auth_security import (
+    MfaSecretCipher,
     build_totp_enrolment,
     ensure_passkey_user_id,
     find_passkey,
@@ -59,6 +60,7 @@ from .auth_security import (
     verify_totp_code,
 )
 from .config import Settings
+from .login_security import LoginThrottle, TrustedProxies
 from .nmchain_client import NmChainClient
 from .store import (
     ALLOWED_USER_ROLES,
@@ -81,15 +83,14 @@ logger = logging.getLogger(__name__)
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_\-]{3,32}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-LOGIN_MAX_ATTEMPTS = int(os.getenv("CUSTOMERS_LOGIN_MAX_ATTEMPTS") or "6")
-LOGIN_WINDOW_SEC = int(os.getenv("CUSTOMERS_LOGIN_WINDOW_SEC") or "600")
 
 _OIDC_CACHE: Dict[str, Any] = {"config_ts": 0.0, "jwks_ts": 0.0, "config": None, "jwks": None}
 _OIDC_CACHE_LOCK = threading.Lock()
-_LOGIN_ATTEMPTS: Dict[str, List[float]] = {}
-_LOGIN_ATTEMPTS_LOCK = threading.Lock()
 _IDENTITY_CACHE_KEY = "_nm_current_identity"
 _IDENTITY_CACHE_MISS = object()
+_BROWSER_SESSION_CACHE_KEY = "_nm_browser_session_user"
+# Cookie key holding the server-side session token (IDPAY-G06).
+_SESSION_ID_KEY = "sid"
 _PENDING_LOGIN_SESSION_KEY = "nm_pending_login"
 _PENDING_TOTP_SETUP_SESSION_KEY = "nm_pending_totp_setup"
 _PENDING_PASSKEY_REGISTRATION_SESSION_KEY = "nm_pending_passkey_registration"
@@ -211,7 +212,23 @@ def _trusted_internal_service_keys() -> set[str]:
     }
 
 
+def _reserved_service_keys() -> set[str]:
+    """Service keys only a platform admin may bind a service account to (IDPAY-G03)."""
+    return {key.lower() for key in _trusted_internal_service_keys()} | {
+        str(key or "").strip().lower() for key in _settings().reserved_service_keys if str(key or "").strip()
+    }
+
+
 def _current_internal_actor() -> Optional[str]:
+    """Return the internal service calling an ``/api/internal/*`` route, if any.
+
+    A static app token always qualifies. A service-account bearer token
+    qualifies only when the account carries the explicit ``internal_service``
+    claim, which only admins and the operator bootstrap can set, and its
+    ``service_key`` names an app token. A matching name alone is not enough
+    (IDPAY-G03): a delegated group manager could create an account called
+    "billing".
+    """
     actor = _current_app_actor()
     if actor:
         return actor
@@ -219,6 +236,8 @@ def _current_internal_actor() -> Optional[str]:
     if not isinstance(identity, dict):
         return None
     if str(identity.get("identity_type") or "").strip().lower() != "service_account":
+        return None
+    if identity.get("internal_service") is not True:
         return None
     service_key = str(identity.get("service_key") or "").strip()
     if not service_key or service_key not in _trusted_internal_service_keys():
@@ -238,34 +257,32 @@ def require_app_token(view: Callable[..., Response]) -> Callable[..., Response]:
     return wrapper
 
 
+def _trusted_proxies() -> TrustedProxies:
+    return current_app.extensions["nm_trusted_proxies"]
+
+
+def _login_throttle() -> LoginThrottle:
+    return current_app.extensions["nm_login_throttle"]
+
+
 def _client_ip() -> str:
-    forwarded = request.headers.get("X-Forwarded-For") or ""
-    if forwarded:
-        return forwarded.split(",", 1)[0].strip()
-    return request.remote_addr or ""
+    """Client address for throttling and audit events (IDPAY-G05).
 
-
-def _login_key(username: str) -> str:
-    return f"{(username or '').strip().lower()}:{_client_ip()}"
+    ``X-Forwarded-For`` is believed only when the TCP peer is listed in
+    ``CUSTOMERS_TRUSTED_PROXIES``; see :class:`TrustedProxies`.
+    """
+    return _trusted_proxies().client_ip(request.remote_addr, request.headers.get("X-Forwarded-For"))
 
 
 def _record_login_attempt(username: str, ok: bool) -> None:
-    key = _login_key(username)
-    now = time.time()
-    with _LOGIN_ATTEMPTS_LOCK:
-        attempts = [ts for ts in _LOGIN_ATTEMPTS.get(key, []) if now - ts < LOGIN_WINDOW_SEC]
-        if not ok:
-            attempts.append(now)
-        _LOGIN_ATTEMPTS[key] = attempts
+    """Count a failed password or second-factor check against the account and address."""
+    if ok:
+        return
+    _login_throttle().record_failure(username, _client_ip())
 
 
 def _login_throttled(username: str) -> bool:
-    key = _login_key(username)
-    now = time.time()
-    with _LOGIN_ATTEMPTS_LOCK:
-        attempts = [ts for ts in _LOGIN_ATTEMPTS.get(key, []) if now - ts < LOGIN_WINDOW_SEC]
-        _LOGIN_ATTEMPTS[key] = attempts
-        return len(attempts) >= LOGIN_MAX_ATTEMPTS
+    return _login_throttle().throttled(username, _client_ip())
 
 
 def _is_secure_request() -> bool:
@@ -944,6 +961,10 @@ def _can_manage_service_account(actor: Optional[str], account: Optional[Dict[str
         return False
     if _is_admin_user(cleaned_actor):
         return True
+    if bool(account.get("internal_service")):
+        # Minting a token for an internal service account would hand out
+        # internal trust, so only platform admins manage them (IDPAY-G03).
+        return False
     principal_username = str(account.get("principal_username") or "").strip()
     if not principal_username:
         return False
@@ -1015,6 +1036,8 @@ def _service_account_payload(
     payload: Dict[str, Any] = {
         **dict(account),
         "identity_type": "service_account",
+        # Explicit claim consumed by Customers and Billing internal routes.
+        "internal_service": bool(account.get("internal_service")),
         "user": str(account.get("service_account_id") or "").strip(),
         "role": "service_account",
         "groups": groups,
@@ -1190,19 +1213,44 @@ def _user_has_local_password(user: Optional[str]) -> bool:
     return bool(entry.get("has_password"))
 
 
+def _mfa_cipher() -> MfaSecretCipher:
+    return current_app.extensions["nm_mfa_cipher"]
+
+
 def _user_security_state(user: Optional[str]) -> Dict[str, Any]:
     cleaned = str(user or "").strip()
     if not cleaned:
-        return security_state_from_metadata({}, secret_key=_settings().secret_key)
-    return security_state_from_metadata(_user_metadata(cleaned), secret_key=_settings().secret_key)
+        return security_state_from_metadata({}, cipher=_mfa_cipher())
+    return security_state_from_metadata(_user_metadata(cleaned), cipher=_mfa_cipher())
 
 
 def _update_user_security_state(user: str, security_state: Dict[str, Any]) -> Dict[str, Any]:
     cleaned = str(user or "").strip()
     if not cleaned:
         raise KeyError("user")
-    _store().users.mutate_metadata(cleaned, lambda metadata: metadata_with_security_state(metadata, security_state, secret_key=_settings().secret_key))
+    _store().users.mutate_metadata(cleaned, lambda metadata: metadata_with_security_state(metadata, security_state, cipher=_mfa_cipher()))
     return security_state
+
+
+def _totp_unavailable_response(user: str) -> Tuple[str, Dict[str, Any], int]:
+    """Refuse a sign-in whose enabled TOTP secret cannot be decrypted (IDPAY-G08).
+
+    Failing open here would let the password alone sign in once the MFA key is
+    lost or rotated without the old key. The operator restores the key ring
+    (``CUSTOMERS_MFA_ENCRYPTION_KEY`` / ``CUSTOMERS_MFA_LEGACY_SECRET_KEYS``).
+    """
+    logger.error(
+        "TOTP secret for %s cannot be decrypted with the configured MFA key ring; refusing sign-in",
+        user,
+    )
+    return (
+        "error",
+        {
+            "error": "mfa_unavailable",
+            "details": "Two-factor verification is temporarily unavailable. Please contact support.",
+        },
+        503,
+    )
 
 
 def _local_security_supported_for_user(user: Optional[str]) -> bool:
@@ -1377,11 +1425,21 @@ def _attempt_local_login(username: str, password: str, *, source: str) -> Tuple[
     if not valid_password(cleaned_password, _settings().password_min_length):
         _record_sensitive_change(cleaned_username, "legacy_password", requires_password_change=True)
     _record_login_attempt(cleaned_username, ok=True)
-    if _totp_enabled_for_user(cleaned_username):
-        session.pop("user", None)
+    totp_state = _user_security_state(cleaned_username).get("totp", {})
+    if bool(totp_state.get("enabled")):
+        if bool(totp_state.get("secret_unreadable")):
+            return _totp_unavailable_response(cleaned_username)
+        _end_browser_session()
+        # The challenge rides in the signed cookie, which a client can replay;
+        # the random id lets the server cap wrong codes per challenge (G05).
         _write_auth_challenge(
             _PENDING_LOGIN_SESSION_KEY,
-            {"user": cleaned_username, "source": source, "factor": "totp"},
+            {
+                "user": cleaned_username,
+                "source": source,
+                "factor": "totp",
+                "challenge_id": secrets.token_urlsafe(18),
+            },
         )
         return (
             "mfa_required",
@@ -1409,16 +1467,34 @@ def _complete_totp_login(code: Any, *, source: str) -> Tuple[str, Dict[str, Any]
         return "error", {"error": "mfa_challenge_missing"}, 400
     if _login_throttled(username):
         return "error", {"error": "too_many_attempts"}, 429
+    challenge_id = str(pending.get("challenge_id") or "").strip()
+    if not challenge_id or _login_throttle().challenge_exhausted(challenge_id):
+        # Challenges issued before this release carry no id; they and spent
+        # challenges both require the password step again.
+        _clear_auth_challenges(_PENDING_LOGIN_SESSION_KEY)
+        return "error", {"error": "mfa_challenge_expired", "details": "Sign in again."}, 401
     security_state = _user_security_state(username)
     totp_state = security_state.get("totp", {})
+    if bool(totp_state.get("enabled")) and bool(totp_state.get("secret_unreadable")):
+        _clear_auth_challenges(_PENDING_LOGIN_SESSION_KEY)
+        return _totp_unavailable_response(username)
     secret = str(totp_state.get("secret") or "").strip()
     if not bool(totp_state.get("enabled")) or not secret:
         _clear_auth_challenges(_PENDING_LOGIN_SESSION_KEY)
         return "error", {"error": "totp_not_enabled"}, 409
     if not verify_totp_code(secret, code):
         _record_login_attempt(username, ok=False)
+        if _login_throttle().record_challenge_failure(challenge_id):
+            _clear_auth_challenges(_PENDING_LOGIN_SESSION_KEY)
+            return "error", {"error": "mfa_challenge_expired", "details": "Too many wrong codes. Sign in again."}, 401
         return "error", {"error": "invalid_mfa_code"}, 401
     _clear_auth_challenges(_PENDING_LOGIN_SESSION_KEY)
+    if bool(totp_state.get("needs_rekey")):
+        # Lazily move a secret read under an older key onto the primary key.
+        try:
+            _update_user_security_state(username, security_state)
+        except Exception as exc:
+            logger.warning("TOTP secret re-encryption failed for %s: %s", username, exc)
     _finalize_login(username, auth_mode="local_mfa", provider="local", source=source)
     session.pop("login_next", None)
     return "success", _login_payload(username, source=source), 200
@@ -1752,9 +1828,9 @@ def _current_request_identity() -> Optional[Dict[str, Any]]:
     if cached is not _IDENTITY_CACHE_MISS:
         return cached
     identity: Optional[Dict[str, Any]] = None
-    session_user = session.get("user")
-    if isinstance(session_user, str) and session_user.strip():
-        identity = _user_identity_payload(session_user.strip())
+    session_user = _browser_session_user()
+    if session_user:
+        identity = _user_identity_payload(session_user)
     else:
         token = _extract_bearer_token(request.headers.get("Authorization") or request.headers.get("authorization"))
         if token and not _current_app_actor():
@@ -1836,8 +1912,97 @@ def _current_session_user() -> Optional[str]:
     cookie, so keeping this boundary explicit protects the token-management
     API if a client credential is ever exposed.
     """
-    user = str(session.get("user") or "").strip()
-    return user or None
+    return _browser_session_user()
+
+
+def _reset_identity_cache() -> None:
+    for key in (_IDENTITY_CACHE_KEY, _BROWSER_SESSION_CACHE_KEY):
+        if hasattr(g, key):
+            delattr(g, key)
+
+
+def _browser_session_user() -> Optional[str]:
+    """Return the user of a browser session that the server still recognises.
+
+    IDPAY-G06. The Flask session is a client-side signed cookie, so clearing it
+    on logout never invalidated a copy. Each sign-in now also creates a
+    ``session`` record in the token store, and the cookie carries its token
+    under ``sid``. A cookie is accepted only while that record is active and
+    belongs to the same user. Logout and password changes revoke records.
+
+    A cookie without ``sid`` (issued before this release), or whose record is
+    revoked or expired, is cleared, so its holder must sign in again. A store
+    error denies this request but keeps the cookie, so a short database outage
+    does not sign everyone out.
+    """
+    cached = getattr(g, _BROWSER_SESSION_CACHE_KEY, _IDENTITY_CACHE_MISS)
+    if cached is not _IDENTITY_CACHE_MISS:
+        return cached
+    result: Optional[str] = None
+    user = session.get("user")
+    if isinstance(user, str) and user.strip():
+        sid = session.get(_SESSION_ID_KEY)
+        record = None
+        verified = True
+        if isinstance(sid, str) and sid.strip():
+            try:
+                record = _store().access_tokens.verify_session(sid.strip())
+            except Exception as exc:
+                logger.warning("browser session verification failed: %s", exc)
+                verified = False
+        if record and str(record.get("user") or "").strip() == user.strip():
+            result = user.strip()
+        elif verified:
+            session.pop("user", None)
+            session.pop(_SESSION_ID_KEY, None)
+    setattr(g, _BROWSER_SESSION_CACHE_KEY, result)
+    return result
+
+
+def _end_browser_session() -> None:
+    """Sign the current browser out and revoke its server-side session record."""
+    sid = session.pop(_SESSION_ID_KEY, None)
+    session.pop("user", None)
+    if isinstance(sid, str) and sid.strip():
+        try:
+            _store().access_tokens.revoke_session(sid.strip())
+        except Exception as exc:
+            logger.warning("browser session revocation failed: %s", exc)
+    _reset_identity_cache()
+
+
+def _start_browser_session(user: str, *, auth_mode: str, source: str) -> None:
+    """Bind this browser to a fresh server-side session record for ``user``."""
+    _end_browser_session()
+    issued = _store().access_tokens.issue_session(
+        user,
+        ttl_seconds=_settings().session_ttl_seconds,
+        meta={"auth_mode": auth_mode, "source": source},
+    )
+    session["user"] = user
+    session[_SESSION_ID_KEY] = issued["token"]
+    _reset_identity_cache()
+
+
+def _revoke_credentials_after_password_change(user: str, *, keep_current_session: bool, include_orchestrator: bool) -> None:
+    """Revoke a user's sign-ins after a password change or admin reset (IDPAY-G06).
+
+    Browser sessions and login-issued bearer tokens are revoked. On a
+    self-service change the caller's own browser session is kept so the user
+    stays signed in. Operator-declared bootstrap tokens are kept. Orchestrator
+    (AARNN client) tokens are durable credentials the user manages on the
+    account page; they are kept on a self-service change and revoked on an
+    admin reset, which is the recovery path for a compromised account.
+    """
+    keep: List[str] = []
+    if keep_current_session:
+        sid = session.get(_SESSION_ID_KEY)
+        if isinstance(sid, str) and sid.strip():
+            keep.append(sid.strip())
+    kinds = ["session", "access"] + (["orchestrator"] if include_orchestrator else [])
+    revoked = _store().access_tokens.revoke_user_tokens(user, kinds=kinds, keep_tokens=keep)
+    logger.info("revoked %d credentials for %s after a password change", revoked, user)
+    _reset_identity_cache()
 
 
 def _orchestrator_token_ttl(payload: Dict[str, Any]) -> Optional[int]:
@@ -1937,7 +2102,7 @@ def _finalize_login(
     subject: Optional[str] = None,
     session_id: Optional[str] = None,
 ) -> None:
-    session["user"] = user
+    _start_browser_session(user, auth_mode=auth_mode, source=source)
     _clear_auth_challenges(
         _PENDING_LOGIN_SESSION_KEY,
         _PENDING_PASSKEY_AUTHENTICATION_SESSION_KEY,
@@ -2038,6 +2203,9 @@ def create_app() -> Flask:
         SESSION_COOKIE_SAMESITE=settings.cookie_samesite,
         SESSION_COOKIE_SECURE=settings.secure_cookies,
         SESSION_COOKIE_DOMAIN=settings.cookie_domain,
+        # Signed cookies older than this are rejected; the server-side session
+        # record (IDPAY-G06) uses the same lifetime.
+        PERMANENT_SESSION_LIFETIME=settings.session_ttl_seconds,
         JSON_SORT_KEYS=False,
     )
 
@@ -2047,6 +2215,24 @@ def create_app() -> Flask:
 
     app.extensions["nm_settings"] = settings
     app.extensions["nm_store"] = store
+    app.extensions["nm_trusted_proxies"] = TrustedProxies(settings.trusted_proxies)
+    app.extensions["nm_mfa_cipher"] = MfaSecretCipher(
+        mfa_keys=settings.mfa_encryption_keys,
+        legacy_secret_keys=settings.mfa_legacy_secret_keys,
+        secret_key=settings.secret_key,
+    )
+    if not settings.mfa_encryption_keys:
+        logger.warning(
+            "CUSTOMERS_MFA_ENCRYPTION_KEY is not set; TOTP secrets are encrypted under a key derived "
+            "from CUSTOMERS_SECRET_KEY, so rotating that key needs CUSTOMERS_MFA_LEGACY_SECRET_KEYS"
+        )
+    app.extensions["nm_login_throttle"] = LoginThrottle(
+        per_address_limit=settings.login_max_attempts,
+        per_account_limit=settings.login_account_max_attempts,
+        window_seconds=settings.login_window_seconds,
+        totp_challenge_limit=settings.totp_challenge_max_attempts,
+        challenge_ttl_seconds=settings.auth_challenge_ttl_seconds,
+    )
     app.extensions["nmchain"] = NmChainClient.from_env()
 
     @app.before_request
@@ -2241,7 +2427,7 @@ def create_app() -> Flask:
     @app.route("/logout")
     def logout() -> Response:
         _clear_auth_challenges()
-        session.pop("user", None)
+        _end_browser_session()
         session.pop("login_next", None)
         return redirect(url_for("login"))
 
@@ -2602,7 +2788,7 @@ def create_app() -> Flask:
     @app.route("/api/logout", methods=["POST"])
     def api_logout() -> Response:
         _clear_auth_challenges()
-        session.pop("user", None)
+        _end_browser_session()
         session.pop("login_next", None)
         return jsonify({"status": "ok"})
 
@@ -2851,6 +3037,7 @@ def create_app() -> Flask:
             return jsonify({"error": "password_unchanged", "details": "Choose a password different from your current password."}), 400
         if not _store().users.set_password(user, new_password):
             return jsonify({"error": "user_not_found"}), 404
+        _revoke_credentials_after_password_change(user, keep_current_session=True, include_orchestrator=False)
         _record_sensitive_change(user, "password", requires_password_change=False)
         _record_identity_event(
             user,
@@ -3104,7 +3291,7 @@ def create_app() -> Flask:
             rp_id=_passkey_rp_id(),
             allow_credentials=credentials,
         )
-        session.pop("user", None)
+        _end_browser_session()
         _write_auth_challenge(
             _PENDING_PASSKEY_AUTHENTICATION_SESSION_KEY,
             {
@@ -3268,6 +3455,11 @@ def create_app() -> Flask:
         _record_sensitive_change(target, "temporary_password", requires_password_change=True)
         if not _store().users.set_password(target, new_password):
             return jsonify({"error": "user_not_found"}), 404
+        _revoke_credentials_after_password_change(
+            target,
+            keep_current_session=(target == actor),
+            include_orchestrator=True,
+        )
         _record_identity_event(
             target,
             role=_role_for_user(target),
@@ -3593,6 +3785,13 @@ def create_app() -> Flask:
             payload.get("display_name") or payload.get("name") or service_account_id
         ).strip() or service_account_id
         description = str(payload.get("description") or "").strip() or None
+        actor_is_admin = _is_admin_user(actor)
+        internal_service = _payload_bool(payload.get("internal_service"), default=False)
+        if internal_service and not actor_is_admin:
+            return jsonify({
+                "error": "forbidden",
+                "details": "Only platform admins can create internal service accounts.",
+            }), 403
         raw_service_key = payload.get("service_key") or payload.get("service")
         service_key = None
         if raw_service_key not in (None, ""):
@@ -3602,6 +3801,11 @@ def create_app() -> Flask:
                 return jsonify({"error": "invalid_service_key"}), 400
             if not _access_store().get_service(service_key):
                 return jsonify({"error": "service_not_found"}), 404
+            if service_key in _reserved_service_keys() and not actor_is_admin:
+                return jsonify({
+                    "error": "reserved_service_key",
+                    "details": "Only platform admins can bind a service account to an internal service.",
+                }), 403
         group_keys = _service_account_group_keys_from_payload(payload)
         if not group_keys:
             return jsonify({"error": "group_keys_required"}), 400
@@ -3622,6 +3826,7 @@ def create_app() -> Flask:
                 service_key=service_key,
                 created_by=actor,
                 metadata=metadata,
+                internal_service=internal_service,
             )
         except ValueError as exc:
             reason = str(exc)
