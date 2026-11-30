@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version as package_version
 from typing import Dict, List, Optional
 
@@ -59,6 +59,22 @@ def parse_app_tokens(raw: str) -> Dict[str, str]:
         if app_id and token:
             tokens[app_id] = token
     return tokens
+
+
+# Internal platform services. A service account bound to one of these keys can be
+# created only by a platform admin (IDPAY-G03); trust still needs the explicit
+# ``internal_service`` flag, never the key alone.
+DEFAULT_RESERVED_SERVICE_KEYS = (
+    "refiner",
+    "billing",
+    "customers",
+    "nmchain",
+    "aarnn",
+    "conductor",
+    "continuum",
+    "gail",
+    "tracey",
+)
 
 
 def _default_service_version() -> str:
@@ -121,6 +137,25 @@ class Settings:
     passkey_rp_id: str
     passkey_rp_name: str
     passkey_allowed_origins: List[str]
+    # Proxy hops whose X-Forwarded-For entries are believed (CIDR strings). Empty
+    # means X-Forwarded-For is ignored and the TCP peer is the client address.
+    trusted_proxies: List[str] = field(default_factory=list)
+    # Failed sign-ins per client address, and per account whatever the address.
+    login_max_attempts: int = 6
+    login_account_max_attempts: int = 20
+    login_window_seconds: int = 600
+    # Wrong TOTP codes accepted for one pending sign-in before it is discarded.
+    totp_challenge_max_attempts: int = 5
+    # Lifetime of a browser session record and of its signed cookie.
+    session_ttl_seconds: int = 31 * 24 * 3600
+    # Fernet keys for TOTP secrets, primary first; older keys decrypt only.
+    mfa_encryption_keys: List[str] = field(default_factory=list)
+    # Previous CUSTOMERS_SECRET_KEY values, used only to decrypt TOTP secrets
+    # written before CUSTOMERS_MFA_ENCRYPTION_KEY existed.
+    mfa_legacy_secret_keys: List[str] = field(default_factory=list)
+    # Service keys that name internal platform services. Only admins may bind a
+    # service account to one of these (the app-token names are always included).
+    reserved_service_keys: List[str] = field(default_factory=list)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -209,4 +244,19 @@ class Settings:
             passkey_rp_id=env_first("CUSTOMERS_PASSKEY_RP_ID", default=""),
             passkey_rp_name=env_first("CUSTOMERS_PASSKEY_RP_NAME", default="NeuralMimicry"),
             passkey_allowed_origins=env_list("CUSTOMERS_PASSKEY_ALLOWED_ORIGINS"),
+            trusted_proxies=env_list("CUSTOMERS_TRUSTED_PROXIES"),
+            login_max_attempts=max(1, env_int("CUSTOMERS_LOGIN_MAX_ATTEMPTS", default=6)),
+            login_account_max_attempts=max(1, env_int("CUSTOMERS_LOGIN_ACCOUNT_MAX_ATTEMPTS", default=20)),
+            login_window_seconds=max(1, env_int("CUSTOMERS_LOGIN_WINDOW_SEC", default=600)),
+            totp_challenge_max_attempts=max(1, env_int("CUSTOMERS_TOTP_CHALLENGE_MAX_ATTEMPTS", default=5)),
+            session_ttl_seconds=max(300, env_int("CUSTOMERS_SESSION_TTL", default=31 * 24 * 3600)),
+            mfa_encryption_keys=env_list("CUSTOMERS_MFA_ENCRYPTION_KEY", "CUSTOMERS_MFA_ENCRYPTION_KEYS"),
+            mfa_legacy_secret_keys=env_list("CUSTOMERS_MFA_LEGACY_SECRET_KEYS"),
+            reserved_service_keys=[
+                item.lower()
+                for item in (
+                    env_list("CUSTOMERS_RESERVED_SERVICE_KEYS")
+                    or list(DEFAULT_RESERVED_SERVICE_KEYS)
+                )
+            ],
         )
