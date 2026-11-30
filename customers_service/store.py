@@ -211,6 +211,12 @@ SCHEMA_STATEMENTS: Sequence[str] = (
     CREATE INDEX IF NOT EXISTS nm_service_accounts_creator_idx
         ON nm_service_accounts (created_by_username, disabled, updated_at DESC)
     """,
+    # IDPAY-G03: explicit internal-service claim. Existing rows default to FALSE;
+    # operator-bootstrapped accounts are marked on the next start.
+    """
+    ALTER TABLE nm_service_accounts
+        ADD COLUMN IF NOT EXISTS internal_service BOOLEAN NOT NULL DEFAULT FALSE
+    """,
     """
     CREATE TABLE IF NOT EXISTS nm_auth_tokens (
         id TEXT PRIMARY KEY,
@@ -321,6 +327,32 @@ def _service_account_group_keys(payload: Dict[str, Any]) -> List[str]:
         seen.add(group_key)
         values.append(group_key)
     return values
+
+
+def _spec_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _bootstrap_service_account_flags(item: Dict[str, Any]) -> Dict[str, Optional[bool]]:
+    """Flags a ``CUSTOMERS_BOOTSTRAP_SERVICE_ACCOUNTS`` entry applies on every start.
+
+    * ``disabled``: bootstrap may disable an account but never re-enables one
+      (IDPAY-G07). Re-enable through ``POST /api/service-accounts/<id>/disable``
+      with ``{"disabled": false}`` as an admin.
+    * ``internal_service``: the operator declares these accounts, so they are
+      internal unless the entry says ``"internal_service": false`` (IDPAY-G03).
+    """
+    flags: Dict[str, Optional[bool]] = {
+        "disabled": True if _spec_bool(item.get("disabled")) else None,
+        "internal_service": True,
+    }
+    if "internal_service" in item:
+        flags["internal_service"] = _spec_bool(item.get("internal_service"))
+    return flags
 
 
 def _timestamp(value: Optional[dt.datetime]) -> Optional[str]:
@@ -561,7 +593,7 @@ class PostgresCentralStore:
                             service_key=item.get("service_key") or item.get("service"),
                             created_by=item.get("created_by") or default_user or None,
                             metadata=item.get("metadata") if isinstance(item.get("metadata"), dict) else None,
-                            disabled=bool(item.get("disabled")),
+                            **_bootstrap_service_account_flags(item),
                         )
                     except ValueError:
                         continue
@@ -2114,6 +2146,7 @@ class PostgresServiceAccountStore:
             "service_key": str(row.get("service_key") or "").strip().lower() or None,
             "created_by": str(row.get("created_by_username") or "").strip() or None,
             "disabled": bool(row.get("disabled")),
+            "internal_service": bool(row.get("internal_service")),
             "metadata": dict(row.get("metadata")) if isinstance(row.get("metadata"), dict) else {},
             "created_at": _timestamp(row.get("created_at")),
             "updated_at": _timestamp(row.get("updated_at")),
@@ -2160,6 +2193,7 @@ class PostgresServiceAccountStore:
                 service_key,
                 created_by_username,
                 disabled,
+                internal_service,
                 metadata,
                 created_at,
                 updated_at
@@ -2194,6 +2228,7 @@ class PostgresServiceAccountStore:
                 service_key,
                 created_by_username,
                 disabled,
+                internal_service,
                 metadata,
                 created_at,
                 updated_at
@@ -2225,6 +2260,7 @@ class PostgresServiceAccountStore:
                 service_key,
                 created_by_username,
                 disabled,
+                internal_service,
                 metadata,
                 created_at,
                 updated_at
@@ -2247,8 +2283,18 @@ class PostgresServiceAccountStore:
         service_key: Optional[str] = None,
         created_by: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
-        disabled: bool = False,
+        disabled: Optional[bool] = None,
+        internal_service: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        """Create or update a service account.
+
+        ``disabled`` and ``internal_service`` set the value when given and keep
+        the stored value when ``None`` (new rows start as ``False``). Bootstrap
+        passes ``disabled=None`` unless its spec disables the account, so a
+        restart never re-enables an account an operator disabled (IDPAY-G07).
+        ``internal_service`` is the explicit claim that internal routes trust
+        (IDPAY-G03); only admins and the operator bootstrap set it.
+        """
         cleaned_id = normalize_service_account_id(service_account_id)
         principal_username = service_account_principal_username(cleaned_id)
         cleaned_service_key = None
@@ -2286,15 +2332,17 @@ class PostgresServiceAccountStore:
                         service_key,
                         created_by_username,
                         disabled,
+                        internal_service,
                         created_at,
                         updated_at,
                         metadata
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, NOW(), NOW(), %s)
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW(), %s)
                     ON CONFLICT (service_account_id) DO UPDATE
                     SET display_name = EXCLUDED.display_name,
                         description = EXCLUDED.description,
                         service_key = COALESCE(EXCLUDED.service_key, nm_service_accounts.service_key),
-                        disabled = EXCLUDED.disabled,
+                        disabled = COALESCE(%s::boolean, nm_service_accounts.disabled),
+                        internal_service = COALESCE(%s::boolean, nm_service_accounts.internal_service),
                         metadata = EXCLUDED.metadata,
                         updated_at = NOW()
                     """,
@@ -2306,7 +2354,10 @@ class PostgresServiceAccountStore:
                         cleaned_service_key,
                         cleaned_created_by,
                         bool(disabled),
+                        bool(internal_service),
                         _jsonb(metadata_value),
+                        None if disabled is None else bool(disabled),
+                        None if internal_service is None else bool(internal_service),
                     ),
                 )
         account = self.get_service_account(cleaned_id, include_disabled=True)
@@ -2332,6 +2383,7 @@ class PostgresServiceAccountStore:
                         service_key,
                         created_by_username,
                         disabled,
+                        internal_service,
                         metadata,
                         created_at,
                         updated_at
@@ -2397,7 +2449,9 @@ class PostgresAccessTokenStore:
                         token_hint = EXCLUDED.token_hint,
                         label = COALESCE(EXCLUDED.label, nm_auth_tokens.label),
                         expires_at = COALESCE(EXCLUDED.expires_at, nm_auth_tokens.expires_at),
-                        disabled = FALSE,
+                        -- A known token value never comes back to life: a revoked
+                        -- bootstrap token stays revoked across restarts (IDPAY-G07).
+                        disabled = nm_auth_tokens.disabled,
                         one_time = EXCLUDED.one_time,
                         meta = COALESCE(EXCLUDED.meta, nm_auth_tokens.meta)
                     RETURNING id, username, label, created_at, expires_at, kind
@@ -2453,15 +2507,121 @@ class PostgresAccessTokenStore:
         ttl_seconds: Optional[int] = None,
         meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        """Declare an operator-supplied (bootstrap) access token.
+
+        Inserts the token if it is new. An existing row keeps its revoked or
+        disabled state (IDPAY-G07): rotate a bootstrap token by changing its
+        value, never by re-enabling the old one. The row is marked
+        ``meta.bootstrap`` so password changes leave it alone.
+        """
         return self._issue(
             username,
             kind="access",
             label=label,
             ttl_seconds=ttl_seconds,
-            meta=meta,
+            meta={**dict(meta or {}), "bootstrap": True},
             one_time=False,
             token=token,
         )
+
+    def issue_session(
+        self,
+        username: str,
+        *,
+        ttl_seconds: int,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Create a server-side browser session record (IDPAY-G06).
+
+        The raw token goes in the signed cookie; only its hash is stored. The
+        ``session`` kind is never accepted as a bearer token.
+        """
+        return self._issue(
+            username,
+            kind="session",
+            label="browser_session",
+            ttl_seconds=ttl_seconds,
+            meta=meta,
+            one_time=False,
+        )
+
+    def verify_session(self, token: str) -> Optional[Dict[str, Any]]:
+        """Return the active session record for ``token``, or ``None``. Read-only."""
+        cleaned = str(token or "").strip()
+        if not cleaned:
+            return None
+        with self.store.pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT t.id, t.username, t.expires_at
+                FROM nm_auth_tokens AS t
+                JOIN nm_users AS u ON u.username = t.username
+                WHERE t.token_hash = %s
+                  AND t.kind = 'session'
+                  AND NOT t.disabled
+                  AND (t.expires_at IS NULL OR t.expires_at > NOW())
+                """,
+                (_hash_token(cleaned),),
+            ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row.get("id"),
+            "user": row.get("username"),
+            "expires_at": _timestamp(row.get("expires_at")),
+        }
+
+    def revoke_session(self, token: str) -> bool:
+        cleaned = str(token or "").strip()
+        if not cleaned:
+            return False
+        with self.store.pool.connection() as conn:
+            with conn.transaction():
+                row = conn.execute(
+                    """
+                    UPDATE nm_auth_tokens
+                    SET disabled = TRUE
+                    WHERE token_hash = %s AND kind = 'session' AND NOT disabled
+                    RETURNING id
+                    """,
+                    (_hash_token(cleaned),),
+                ).fetchone()
+        return bool(row)
+
+    def revoke_user_tokens(
+        self,
+        username: str,
+        *,
+        kinds: Sequence[str],
+        keep_tokens: Sequence[str] = (),
+    ) -> int:
+        """Disable a user's tokens of ``kinds``; return how many were revoked.
+
+        ``keep_tokens`` lists raw token values to leave active (the caller's own
+        session). Bootstrap tokens declared by the operator are never revoked
+        here.
+        """
+        cleaned_user = str(username or "").strip()
+        cleaned_kinds = [str(kind or "").strip() for kind in kinds if str(kind or "").strip()]
+        if not cleaned_user or not cleaned_kinds:
+            return 0
+        keep_hashes = [_hash_token(str(token).strip()) for token in keep_tokens if str(token or "").strip()]
+        with self.store.pool.connection() as conn:
+            with conn.transaction():
+                rows = conn.execute(
+                    """
+                    UPDATE nm_auth_tokens
+                    SET disabled = TRUE
+                    WHERE username = %s
+                      AND kind = ANY(%s)
+                      AND NOT disabled
+                      AND NOT (token_hash = ANY(%s))
+                      AND COALESCE(meta->>'bootstrap', 'false') <> 'true'
+                    RETURNING id
+                    """,
+                    (cleaned_user, cleaned_kinds, keep_hashes),
+                ).fetchall()
+        return len(rows or [])
 
     def issue_orchestrator(
         self,
@@ -4237,6 +4397,7 @@ class FileServiceAccountStore:
             "service_key": str(entry.get("service_key") or "").strip().lower() or None,
             "created_by": str(entry.get("created_by") or entry.get("created_by_username") or "").strip() or None,
             "disabled": bool(entry.get("disabled")),
+            "internal_service": bool(entry.get("internal_service")),
             "metadata": dict(entry.get("metadata")) if isinstance(entry.get("metadata"), dict) else {},
             "created_at": entry.get("created_at"),
             "updated_at": entry.get("updated_at"),
@@ -4297,8 +4458,10 @@ class FileServiceAccountStore:
         service_key: Optional[str] = None,
         created_by: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
-        disabled: bool = False,
+        disabled: Optional[bool] = None,
+        internal_service: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        """Create or update a service account; same semantics as the PostgreSQL store."""
         cleaned_id = normalize_service_account_id(service_account_id)
         cleaned_service_key = None
         if service_key not in (None, ""):
@@ -4315,12 +4478,16 @@ class FileServiceAccountStore:
             and str(existing_user.get("subject") or "").strip() == cleaned_id
         ):
             raise ValueError("principal_username_conflict")
-        self.users.upsert_external_user(
-            principal_username,
-            role="user",
-            provider=SERVICE_ACCOUNT_PROVIDER,
-            subject=cleaned_id,
-        )
+        if not existing_user:
+            # The principal already exists on every later upsert. Calling the
+            # user upsert again raised "principal_username_conflict", so the
+            # second bootstrap silently skipped every account (IDPAY-G07).
+            self.users.upsert_external_user(
+                principal_username,
+                role="user",
+                provider=SERVICE_ACCOUNT_PROVIDER,
+                subject=cleaned_id,
+            )
         now = self._timestamp_now()
         with self.lock:
             existing = dict(self.data.get("service_accounts", {}).get(cleaned_id) or {})
@@ -4334,7 +4501,10 @@ class FileServiceAccountStore:
                 or None,
                 "service_key": cleaned_service_key or existing.get("service_key"),
                 "created_by": existing.get("created_by") or cleaned_created_by,
-                "disabled": bool(disabled),
+                "disabled": bool(existing.get("disabled")) if disabled is None else bool(disabled),
+                "internal_service": (
+                    bool(existing.get("internal_service")) if internal_service is None else bool(internal_service)
+                ),
                 "metadata": dict(metadata or existing.get("metadata") or {}),
                 "created_at": existing.get("created_at") or now,
                 "updated_at": now,
@@ -4436,6 +4606,14 @@ class FileTokenStore:
             replaced = False
             for idx, existing in enumerate(tokens):
                 if existing.get("token_hash") == entry["token_hash"]:
+                    # Same behaviour as the PostgreSQL upsert: keep the row's
+                    # identity and never re-enable a revoked value (IDPAY-G07).
+                    entry["id"] = existing.get("id") or entry["id"]
+                    entry["created_at"] = existing.get("created_at") or entry["created_at"]
+                    entry["last_used_at"] = existing.get("last_used_at")
+                    entry["disabled"] = bool(existing.get("disabled"))
+                    entry["label"] = label if label is not None else existing.get("label")
+                    entry["expires_at"] = entry["expires_at"] or existing.get("expires_at")
                     tokens[idx] = entry
                     replaced = True
                     break
@@ -4445,10 +4623,10 @@ class FileTokenStore:
             self._write()
         return {
             "token": raw_token,
-            "id": token_id,
+            "id": entry["id"],
             "user": username,
             "token_hint": entry["token_hint"],
-            "label": label,
+            "label": entry["label"],
             "created_at": entry["created_at"],
             "expires_at": entry["expires_at"],
             "kind": kind,
@@ -4499,14 +4677,104 @@ class FileTokenStore:
         ttl_seconds: Optional[int] = None,
         meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        """Declare an operator-supplied (bootstrap) access token.
+
+        Matches :meth:`PostgresAccessTokenStore.ensure_token`: a revoked value
+        stays revoked across restarts, and the row is marked ``meta.bootstrap``.
+        """
         return self._issue(
             username,
             kind="access",
             label=label,
             ttl_seconds=ttl_seconds,
-            meta=meta,
+            meta={**dict(meta or {}), "bootstrap": True},
             token=token,
         )
+
+    def issue_session(
+        self,
+        username: str,
+        *,
+        ttl_seconds: int,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Create a server-side browser session record (IDPAY-G06)."""
+        return self._issue(
+            username,
+            kind="session",
+            label="browser_session",
+            ttl_seconds=ttl_seconds,
+            meta=meta,
+        )
+
+    def verify_session(self, token: str) -> Optional[Dict[str, Any]]:
+        """Return the active session record for ``token``, or ``None``. Read-only."""
+        cleaned = str(token or "").strip()
+        if not cleaned:
+            return None
+        token_hash = _hash_token(cleaned)
+        now = self._now()
+        with self.lock:
+            for entry in self.data.get("tokens", []):
+                if not isinstance(entry, dict) or entry.get("token_hash") != token_hash:
+                    continue
+                if entry.get("kind") != "session" or entry.get("disabled") or self._entry_expired(entry, now):
+                    return None
+                return {
+                    "id": entry.get("id"),
+                    "user": entry.get("username"),
+                    "expires_at": entry.get("expires_at"),
+                }
+        return None
+
+    def revoke_session(self, token: str) -> bool:
+        cleaned = str(token or "").strip()
+        if not cleaned:
+            return False
+        token_hash = _hash_token(cleaned)
+        with self.lock:
+            for entry in self.data.get("tokens", []):
+                if not isinstance(entry, dict) or entry.get("token_hash") != token_hash:
+                    continue
+                if entry.get("kind") != "session" or entry.get("disabled"):
+                    return False
+                entry["disabled"] = True
+                entry["updated_at"] = _timestamp(self._now())
+                self._write()
+                return True
+        return False
+
+    def revoke_user_tokens(
+        self,
+        username: str,
+        *,
+        kinds: Sequence[str],
+        keep_tokens: Sequence[str] = (),
+    ) -> int:
+        """Disable a user's tokens of ``kinds``, except ``keep_tokens`` and bootstrap rows."""
+        cleaned_user = str(username or "").strip()
+        wanted = {str(kind or "").strip() for kind in kinds if str(kind or "").strip()}
+        if not cleaned_user or not wanted:
+            return 0
+        keep_hashes = {_hash_token(str(token).strip()) for token in keep_tokens if str(token or "").strip()}
+        revoked = 0
+        with self.lock:
+            now = _timestamp(self._now())
+            for entry in self.data.get("tokens", []):
+                if not isinstance(entry, dict):
+                    continue
+                if str(entry.get("username") or "").strip() != cleaned_user or entry.get("kind") not in wanted:
+                    continue
+                if entry.get("disabled") or entry.get("token_hash") in keep_hashes:
+                    continue
+                if bool((entry.get("meta") or {}).get("bootstrap")):
+                    continue
+                entry["disabled"] = True
+                entry["updated_at"] = now
+                revoked += 1
+            if revoked:
+                self._write()
+        return revoked
 
     def verify(self, token: str) -> Optional[Dict[str, Any]]:
         cleaned = str(token or "").strip()
@@ -4864,7 +5132,7 @@ class FileStoreBundle:
                             service_key=item.get("service_key") or item.get("service"),
                             created_by=item.get("created_by") or default_user or None,
                             metadata=item.get("metadata") if isinstance(item.get("metadata"), dict) else None,
-                            disabled=bool(item.get("disabled")),
+                            **_bootstrap_service_account_flags(item),
                         )
                     except ValueError:
                         continue
