@@ -3,6 +3,7 @@ from __future__ import annotations
 import atexit
 import base64
 import concurrent.futures
+import datetime as dt
 import hashlib
 import json
 import logging
@@ -65,11 +66,27 @@ from .nmchain_client import NmChainClient
 from .store import (
     ALLOWED_USER_ROLES,
     GROUP_SYSTEM_KEYS,
+    KEEP_EXPIRY,
     SERVICE_ACCOUNT_PROVIDER,
     TEAM_MEMBERSHIP_STATUS_ACTIVE,
     TEAM_MEMBERSHIP_STATUS_PENDING,
     create_central_store_from_env,
     normalize_service_account_id,
+)
+from .token_policy import (
+    LegacyTokenLog,
+    TokenPolicyError,
+    clamp_identity_to_scopes,
+    default_orchestrator_scopes,
+    legacy_tokens_denied,
+    orchestrator_token_ttl,
+    parse_scopes,
+    policy_summary,
+    policy_violations,
+    scope_string,
+    service_account_token_ttl,
+    token_scopes,
+    validate_scopes,
 )
 from .profile_settings import (
     SettingsValidationError,
@@ -182,12 +199,21 @@ def _submit_background_api_exchange(
 
 
 def _extract_bearer_token(auth_header: Optional[str]) -> Optional[str]:
+    """The token of an ``Authorization: Bearer <token>`` header, else ``None``.
+
+    G3: a bare token value (no scheme) or any other scheme is no longer read
+    as a token. ``CUSTOMERS_REQUIRE_BEARER_PREFIX=0`` is the rollback switch
+    that accepts a bare value again, with a warning.
+    """
     if not auth_header:
         return None
     parts = auth_header.strip().split()
     if len(parts) == 2 and parts[0].lower() == "bearer":
-        return parts[1].strip()
-    return auth_header.strip()
+        return parts[1].strip() or None
+    if len(parts) == 1 and not _settings().require_bearer_prefix:
+        logger.warning("accepted an Authorization header without the Bearer scheme (CUSTOMERS_REQUIRE_BEARER_PREFIX=0)")
+        return parts[0]
+    return None
 
 
 def _current_app_actor() -> Optional[str]:
@@ -1010,6 +1036,11 @@ def _service_account_token_payload(token_entry: Dict[str, Any], account: Dict[st
         "last_used_at": token_entry.get("last_used_at"),
         "disabled": bool(token_entry.get("disabled")),
         "meta": token_entry.get("meta") if isinstance(token_entry.get("meta"), dict) else {},
+        "policy_warnings": (
+            []
+            if bool(token_entry.get("disabled"))
+            else policy_violations({**token_entry, "kind": "access"}, service_account=True, settings=_settings())
+        ),
     }
 
 
@@ -1846,11 +1877,59 @@ def _current_request_identity() -> Optional[Dict[str, Any]]:
                         principal_username,
                         include_disabled=True,
                     )
-                    if service_account:
-                        identity = None if bool(service_account.get("disabled")) else _service_account_payload(service_account)
-                    else:
-                        identity = _user_identity_payload(principal_username)
+                    identity = _bearer_identity(verified, principal_username, service_account)
     setattr(g, _IDENTITY_CACHE_KEY, identity)
+    return identity
+
+
+def _bearer_identity(
+    verified: Dict[str, Any],
+    principal_username: str,
+    service_account: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Identity for a verified bearer token, after the G3 token policy.
+
+    A legacy token (no expiry, unscoped orchestrator token, lifetime above the
+    maximum) is accepted and logged under ``warn`` and refused under ``deny``
+    or after the grace deadline. A scoped orchestrator token yields the user's
+    identity narrowed to its scopes. Every bearer identity carries a
+    ``credential`` block (kind, expiry, scopes, policy warnings; never the
+    value) so a service can see what it is holding.
+    """
+    settings = _settings()
+    reasons = policy_violations(verified, service_account=service_account is not None, settings=settings)
+    if reasons:
+        denied = legacy_tokens_denied(settings)
+        principal = (
+            str(service_account.get("service_account_id") or principal_username)
+            if service_account
+            else principal_username
+        )
+        current_app.extensions["nm_legacy_token_log"].record(
+            verified, principal=principal, reasons=reasons, denied=denied
+        )
+        if denied:
+            return None
+    kind = str(verified.get("kind") or "access")
+    scopes = token_scopes(verified.get("meta")) if kind == "orchestrator" else {}
+    if service_account:
+        if bool(service_account.get("disabled")):
+            return None
+        identity = _service_account_payload(service_account)
+    else:
+        identity = _user_identity_payload(principal_username)
+        if scopes:
+            identity = clamp_identity_to_scopes(identity, scopes)
+    credential: Dict[str, Any] = {
+        "kind": kind,
+        "token_id": verified.get("id"),
+        "expires_at": verified.get("expires_at"),
+        "policy_warnings": reasons,
+    }
+    if kind == "orchestrator":
+        credential["scopes"] = scopes
+        credential["scope"] = scope_string(scopes)
+    identity["credential"] = credential
     return identity
 
 
@@ -1859,6 +1938,10 @@ def _current_user() -> Optional[str]:
     if not isinstance(identity, dict):
         return None
     if str(identity.get("identity_type") or "").strip() == "service_account":
+        return None
+    if identity.get("token_scoped"):
+        # A scoped orchestrator token is for other services. It never acts on
+        # Customers' own account, user or admin API, whatever its scopes (G3).
         return None
     user = str(identity.get("user") or "").strip()
     return user or None
@@ -2005,23 +2088,39 @@ def _revoke_credentials_after_password_change(user: str, *, keep_current_session
     _reset_identity_cache()
 
 
-def _orchestrator_token_ttl(payload: Dict[str, Any]) -> Optional[int]:
-    raw_days = payload.get("expires_in_days")
-    if raw_days in (None, ""):
-        return None
-    try:
-        days = int(raw_days)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("invalid_token_expiry") from exc
-    if days < 0 or days > 3650:
-        raise ValueError("invalid_token_expiry")
-    return days * 86400 if days else None
+def _requested_orchestrator_scopes(
+    user: str,
+    payload: Dict[str, Any],
+    *,
+    fallback: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """The scopes for a new orchestrator token, checked against the user's grants.
+
+    ``scopes`` (or ``scope``) in the payload wins; otherwise ``fallback`` (the
+    token being rotated); otherwise the user's current AARNN grant. Raises
+    ``TokenPolicyError``.
+    """
+    held_access = _user_identity_payload(user).get("service_access") or {}
+    raw = payload.get("scopes", payload.get("scope"))
+    if raw is not None:
+        requested = parse_scopes(raw)
+    elif fallback:
+        requested = dict(fallback)
+    else:
+        return default_orchestrator_scopes(held_access)
+    return validate_scopes(requested, held_access)
 
 
 def _orchestrator_token_payload(entry: Dict[str, Any]) -> Dict[str, Any]:
     expires_at = str(entry.get("expires_at") or "").strip()
     status = "revoked" if bool(entry.get("disabled")) else (
         "expired" if expires_at and expires_at <= _now_iso() else "active"
+    )
+    scopes = token_scopes(entry.get("meta"))
+    policy_warnings = policy_violations(
+        {**entry, "kind": "orchestrator"},
+        service_account=False,
+        settings=_settings(),
     )
     return {
         "id": entry.get("id"),
@@ -2032,7 +2131,14 @@ def _orchestrator_token_payload(entry: Dict[str, Any]) -> Dict[str, Any]:
         "expires_at": entry.get("expires_at"),
         "status": status,
         "disabled": bool(entry.get("disabled")),
-        "permissions": "Uses the AARNN and other services currently granted to your account.",
+        "scopes": scopes,
+        "scope": scope_string(scopes),
+        "policy_warnings": policy_warnings if status == "active" else [],
+        "permissions": (
+            "Limited to: " + scope_string(scopes)
+            if scopes
+            else "Legacy token: uses every service granted to your account. Rotate it to limit it."
+        ),
     }
 
 
@@ -2056,6 +2162,13 @@ def _issue_service_account_access_token(
     ttl_seconds: Optional[int] = None,
     meta: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    """Issue a service-account token; it always expires (G3).
+
+    ``ttl_seconds`` must already be validated with
+    ``service_account_token_ttl``; ``None`` means the configured default.
+    """
+    if ttl_seconds in (None, ""):
+        ttl_seconds = _settings().service_account_token_default_ttl_seconds
     principal_username = str(account.get("principal_username") or "").strip()
     service_account_id = str(account.get("service_account_id") or "").strip()
     if not principal_username or not service_account_id:
@@ -2143,6 +2256,7 @@ def _auth_config_payload() -> Dict[str, Any]:
         "self_registration_enabled": self_registration_available,
         "team_provisioning_available": True,
         "service_accounts_supported": True,
+        "token_policy": policy_summary(settings),
         "totp_supported": local_auth_available,
         "passkeys_supported": local_auth_available,
     }
@@ -2226,6 +2340,7 @@ def create_app() -> Flask:
             "CUSTOMERS_MFA_ENCRYPTION_KEY is not set; TOTP secrets are encrypted under a key derived "
             "from CUSTOMERS_SECRET_KEY, so rotating that key needs CUSTOMERS_MFA_LEGACY_SECRET_KEYS"
         )
+    app.extensions["nm_legacy_token_log"] = LegacyTokenLog()
     app.extensions["nm_login_throttle"] = LoginThrottle(
         per_address_limit=settings.login_max_attempts,
         per_account_limit=settings.login_account_max_attempts,
@@ -2904,28 +3019,35 @@ def create_app() -> Flask:
         if not label or len(label) > 100:
             return jsonify({"error": "invalid_token_label", "details": "Token name must be 1-100 characters."}), 400
         try:
-            ttl_seconds = _orchestrator_token_ttl(payload)
-            issued = _store().access_tokens.issue_orchestrator(
-                user,
-                label=label,
-                ttl_seconds=ttl_seconds,
-            )
-        except ValueError as exc:
-            if str(exc) == "invalid_token_expiry":
-                return jsonify({"error": "invalid_token_expiry", "details": "Expiry must be between 0 and 3650 days."}), 400
-            raise
+            scopes = _requested_orchestrator_scopes(user, payload)
+            ttl_seconds, ttl_warnings = orchestrator_token_ttl(payload, _settings())
+        except TokenPolicyError as exc:
+            return jsonify(exc.payload()), 400
+        if ttl_seconds is None:
+            ttl_seconds = _settings().orchestrator_token_default_ttl_seconds
+        issued = _store().access_tokens.issue_orchestrator(
+            user,
+            label=label,
+            ttl_seconds=ttl_seconds,
+            meta={"scopes": scopes},
+        )
         _record_identity_event(
             user,
             role=_role_for_user(user),
             email=_email_for_user(user),
             provider="profile",
-            meta={"source": "api_profile_orchestrator_token_create", "token_id": issued.get("id")},
+            meta={
+                "source": "api_profile_orchestrator_token_create",
+                "token_id": issued.get("id"),
+                "scope": scope_string(scopes),
+            },
         )
         return jsonify(
             {
                 "status": "ok",
                 "token": issued.get("token"),
                 "token_record": _orchestrator_token_payload(issued),
+                "warnings": ttl_warnings,
                 "warning": "Copy this token now. It cannot be displayed again after this response.",
             }
         ), 201
@@ -2952,18 +3074,42 @@ def create_app() -> Flask:
         label = str(payload.get("label") or "").strip()
         if not label or len(label) > 100:
             return jsonify({"error": "invalid_token_label", "details": "Token name must be 1-100 characters."}), 400
-        try:
-            ttl_seconds = _orchestrator_token_ttl(payload)
-            updated = _store().access_tokens.update_orchestrator(
-                token_id,
-                user,
-                label=label,
-                ttl_seconds=ttl_seconds,
-            )
-        except ValueError as exc:
-            if str(exc) == "invalid_token_expiry":
-                return jsonify({"error": "invalid_token_expiry", "details": "Expiry must be between 0 and 3650 days."}), 400
-            raise
+        existing = next(
+            (item for item in _store().access_tokens.list_orchestrator_tokens(user) if item.get("id") == token_id),
+            None,
+        )
+        if not existing:
+            return jsonify({"error": "token_not_found"}), 404
+        # G3: an edit may rename a token or bring its expiry forward, never
+        # extend it (that would let one value live past the maximum). The
+        # account page's "0 days" means "leave the expiry alone".
+        new_expiry: Any = KEEP_EXPIRY
+        warnings: List[str] = []
+        days_only = all(payload.get(field) in (None, "") for field in ("expires_in_seconds", "ttl_seconds"))
+        if not (days_only and str(payload.get("expires_in_days", "")).strip() in {"", "0"}):
+            try:
+                ttl_seconds, warnings = orchestrator_token_ttl(payload, _settings())
+            except TokenPolicyError as exc:
+                return jsonify(exc.payload()), 400
+            if ttl_seconds is not None:
+                candidate = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=ttl_seconds)
+                current_raw = str(existing.get("expires_at") or "").strip()
+                current = None
+                if current_raw:
+                    try:
+                        current = dt.datetime.fromisoformat(current_raw.replace("Z", "+00:00"))
+                    except ValueError:
+                        current = None
+                if current is None or candidate < current:
+                    new_expiry = candidate
+                else:
+                    warnings = [*warnings, "expiry_not_extended"]
+        updated = _store().access_tokens.update_orchestrator(
+            token_id,
+            user,
+            label=label,
+            expires_at=new_expiry,
+        )
         if not updated:
             return jsonify({"error": "token_not_found"}), 404
         _record_identity_event(
@@ -2973,7 +3119,7 @@ def create_app() -> Flask:
             provider="profile",
             meta={"source": "api_profile_orchestrator_token_update", "token_id": token_id},
         )
-        return jsonify({"status": "ok", "token_record": _orchestrator_token_payload(updated)})
+        return jsonify({"status": "ok", "token_record": _orchestrator_token_payload(updated), "warnings": warnings})
 
     @app.route("/api/profile/orchestrator-tokens/<token_id>/rotate", methods=["POST"])
     def api_profile_orchestrator_token_rotate(token_id: str) -> Response:
@@ -2995,24 +3141,43 @@ def create_app() -> Flask:
         if not label or len(label) > 100:
             return jsonify({"error": "invalid_token_label", "details": "Token name must be 1-100 characters."}), 400
         try:
-            ttl_seconds = _orchestrator_token_ttl(payload)
-        except ValueError:
-            return jsonify({"error": "invalid_token_expiry", "details": "Expiry must be between 0 and 3650 days."}), 400
+            # A rotated legacy (unscoped) token gets the default scopes.
+            scopes = _requested_orchestrator_scopes(
+                user,
+                payload,
+                fallback=token_scopes(existing.get("meta")) or None,
+            )
+            ttl_seconds, ttl_warnings = orchestrator_token_ttl(payload, _settings())
+        except TokenPolicyError as exc:
+            return jsonify(exc.payload()), 400
+        if ttl_seconds is None:
+            ttl_seconds = _settings().orchestrator_token_default_ttl_seconds
         if not _store().access_tokens.revoke_orchestrator(token_id, user):
             return jsonify({"error": "token_not_found"}), 404
-        issued = _store().access_tokens.issue_orchestrator(user, label=label, ttl_seconds=ttl_seconds)
+        issued = _store().access_tokens.issue_orchestrator(
+            user,
+            label=label,
+            ttl_seconds=ttl_seconds,
+            meta={"scopes": scopes},
+        )
         _record_identity_event(
             user,
             role=_role_for_user(user),
             email=_email_for_user(user),
             provider="profile",
-            meta={"source": "api_profile_orchestrator_token_rotate", "token_id": token_id, "new_token_id": issued.get("id")},
+            meta={
+                "source": "api_profile_orchestrator_token_rotate",
+                "token_id": token_id,
+                "new_token_id": issued.get("id"),
+                "scope": scope_string(scopes),
+            },
         )
         return jsonify(
             {
                 "status": "ok",
                 "token": issued.get("token"),
                 "token_record": _orchestrator_token_payload(issued),
+                "warnings": ttl_warnings,
                 "warning": "The previous token has been revoked. Copy this token now; it cannot be displayed again.",
             }
         ), 201
@@ -3817,6 +3982,16 @@ def create_app() -> Flask:
                 return jsonify({"error": "forbidden"}), 403
             if not _can_manage_group(actor, group_key):
                 return jsonify({"error": "forbidden"}), 403
+        token_ttl_seconds: Optional[int] = None
+        if _payload_bool(payload.get("issue_token"), default=True):
+            try:
+                token_ttl_seconds = service_account_token_ttl(
+                    payload.get("token_ttl_seconds"),
+                    _settings(),
+                    code="invalid_token_ttl_seconds",
+                )
+            except TokenPolicyError as exc:
+                return jsonify(exc.payload()), 400
         metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else None
         try:
             account = _service_account_store().upsert_service_account(
@@ -3848,12 +4023,7 @@ def create_app() -> Flask:
             "service_account": _service_account_payload(account, actor=actor, include_tokens=True),
         }
         if _payload_bool(payload.get("issue_token"), default=True):
-            ttl_seconds = payload.get("token_ttl_seconds")
-            if ttl_seconds not in (None, ""):
-                try:
-                    ttl_seconds = int(ttl_seconds)
-                except Exception:
-                    return jsonify({"error": "invalid_token_ttl_seconds"}), 400
+            ttl_seconds = token_ttl_seconds
             label = str(payload.get("token_label") or payload.get("label") or "service_account_create").strip() or None
             meta_payload = payload.get("token_meta") if isinstance(payload.get("token_meta"), dict) else {}
             issued = _issue_service_account_access_token(
@@ -3891,12 +4061,10 @@ def create_app() -> Flask:
         if bool(account.get("disabled")):
             return jsonify({"error": "service_account_disabled"}), 409
         payload = request.get_json(force=True, silent=True) or {}
-        ttl_seconds = payload.get("ttl_seconds")
-        if ttl_seconds not in (None, ""):
-            try:
-                ttl_seconds = int(ttl_seconds)
-            except Exception:
-                return jsonify({"error": "invalid_ttl_seconds"}), 400
+        try:
+            ttl_seconds = service_account_token_ttl(payload.get("ttl_seconds"), _settings())
+        except TokenPolicyError as exc:
+            return jsonify(exc.payload()), 400
         label = str(payload.get("label") or "service_account_issue").strip() or None
         meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else None
         issued = _issue_service_account_access_token(
@@ -3941,6 +4109,170 @@ def create_app() -> Flask:
                 "status": "revoked",
                 "id": token_id,
                 "service_account": _service_account_payload(account, actor=actor, include_tokens=True),
+            }
+        )
+
+    @app.route("/api/service-accounts/<service_account_id>/tokens/<token_id>/rotate", methods=["POST"])
+    def api_service_account_token_rotate(service_account_id: str, token_id: str) -> Response:
+        """Replace a service-account token (G3).
+
+        The new token gets ``ttl_seconds`` (default and maximum from the token
+        policy). The old one is revoked now, or with ``overlap_seconds`` it
+        keeps working that long (up to the configured maximum overlap) so the
+        service can roll to the new value without an outage.
+        """
+        actor = _current_user()
+        if not actor:
+            return jsonify({"error": "unauthorized"}), 401
+        account = _service_account_record(service_account_id, include_disabled=True)
+        if not account:
+            return jsonify({"error": "service_account_not_found"}), 404
+        if not _can_manage_service_account(actor, account):
+            return jsonify({"error": "forbidden"}), 403
+        if bool(account.get("disabled")):
+            return jsonify({"error": "service_account_disabled"}), 409
+        principal_username = str(account.get("principal_username") or "").strip()
+        existing = next(
+            (
+                item
+                for item in _store().access_tokens.list_tokens(principal_username)
+                if str(item.get("id") or "").strip() == token_id
+            ),
+            None,
+        )
+        if not existing:
+            return jsonify({"error": "token_not_found"}), 404
+        if bool(existing.get("disabled")):
+            return jsonify({"error": "token_revoked"}), 409
+        payload = request.get_json(force=True, silent=True) or {}
+        settings = _settings()
+        try:
+            ttl_seconds = service_account_token_ttl(payload.get("ttl_seconds"), settings)
+        except TokenPolicyError as exc:
+            return jsonify(exc.payload()), 400
+        overlap_seconds = 0
+        raw_overlap = payload.get("overlap_seconds")
+        if raw_overlap not in (None, ""):
+            try:
+                if isinstance(raw_overlap, bool):
+                    raise ValueError
+                overlap_seconds = int(raw_overlap)
+            except (TypeError, ValueError):
+                overlap_seconds = -1
+            if overlap_seconds < 0 or overlap_seconds > settings.token_rotation_max_overlap_seconds:
+                return jsonify({
+                    "error": "invalid_overlap_seconds",
+                    "details": "overlap_seconds must be between 0 and the configured maximum.",
+                    "max_overlap_seconds": settings.token_rotation_max_overlap_seconds,
+                }), 400
+        label = str(payload.get("label") or existing.get("label") or "service_account_rotate").strip() or None
+        carried_meta = {
+            key: value
+            for key, value in dict(existing.get("meta") or {}).items()
+            if key not in {"bootstrap", "identity_type", "service_account_id", "service_key", "rotated_from"}
+        }
+        issued = _issue_service_account_access_token(
+            account,
+            label=label,
+            ttl_seconds=ttl_seconds,
+            meta={**carried_meta, "rotated_from": token_id},
+        )
+        previous_expires_at: Optional[str] = None
+        if overlap_seconds:
+            cutoff = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=overlap_seconds)
+            _store().access_tokens.expire_access_token(token_id, cutoff)
+            refreshed = next(
+                (
+                    item
+                    for item in _store().access_tokens.list_tokens(principal_username)
+                    if str(item.get("id") or "").strip() == token_id
+                ),
+                None,
+            )
+            previous_expires_at = (refreshed or {}).get("expires_at")
+        else:
+            _store().access_tokens.revoke(token_id)
+        logger.info(
+            "service-account token rotated: account=%s old=%s new=%s overlap=%ss by=%s",
+            account.get("service_account_id"),
+            token_id,
+            (issued.get("access_token_record") or {}).get("id"),
+            overlap_seconds,
+            actor,
+        )
+        return (
+            jsonify(
+                {
+                    "status": "ok",
+                    "rotated_token_id": token_id,
+                    "previous_token_status": "expiring" if overlap_seconds else "revoked",
+                    "previous_token_expires_at": previous_expires_at,
+                    "service_account": _service_account_payload(account, actor=actor, include_tokens=True),
+                    **issued,
+                }
+            ),
+            201,
+        )
+
+    @app.route("/api/admin/token-audit")
+    def api_admin_token_audit() -> Response:
+        """Admin report of active bearer tokens that break the G3 policy.
+
+        Lists id, owner, kind, label, dates and the reasons; never a token
+        value or hint. ``?all=1`` also lists compliant tokens.
+        """
+        actor = _current_user()
+        if not actor:
+            return jsonify({"error": "unauthorized"}), 401
+        if not _is_admin_user(actor):
+            return jsonify({"error": "forbidden"}), 403
+        settings = _settings()
+        include_all = _payload_bool(request.args.get("all"), default=False)
+        rows = _store().access_tokens.list_active_bearer_tokens()
+        service_accounts: Dict[str, Optional[Dict[str, Any]]] = {}
+        by_reason: Dict[str, int] = {}
+        non_compliant = 0
+        entries: List[Dict[str, Any]] = []
+        for row in rows:
+            principal = str(row.get("user") or "").strip()
+            if principal not in service_accounts:
+                service_accounts[principal] = _service_account_for_principal(principal, include_disabled=True)
+            account = service_accounts[principal]
+            reasons = policy_violations(row, service_account=account is not None, settings=settings)
+            if reasons:
+                non_compliant += 1
+                for reason in reasons:
+                    by_reason[reason] = by_reason.get(reason, 0) + 1
+            elif not include_all:
+                continue
+            meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+            kind = str(row.get("kind") or "access")
+            entries.append(
+                {
+                    "id": row.get("id"),
+                    "kind": kind,
+                    "principal": principal,
+                    "principal_type": "service_account" if account else "user",
+                    "service_account_id": (account or {}).get("service_account_id"),
+                    "label": row.get("label"),
+                    "bootstrap": bool(meta.get("bootstrap")),
+                    "scope": scope_string(token_scopes(meta)) if kind == "orchestrator" else None,
+                    "created_at": row.get("created_at"),
+                    "expires_at": row.get("expires_at"),
+                    "last_used_at": row.get("last_used_at"),
+                    "policy_warnings": reasons,
+                }
+            )
+        return jsonify(
+            {
+                "policy": policy_summary(settings),
+                "legacy_tokens_denied_now": legacy_tokens_denied(settings),
+                "summary": {
+                    "active_tokens": len(rows),
+                    "non_compliant": non_compliant,
+                    "by_reason": by_reason,
+                },
+                "tokens": entries,
             }
         )
 

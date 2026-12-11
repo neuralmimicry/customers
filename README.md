@@ -201,7 +201,12 @@ Public JSON routes:
 - `GET /api/service-accounts/<service_account_id>`
 - `POST /api/service-accounts/<service_account_id>/tokens`
 - `DELETE /api/service-accounts/<service_account_id>/tokens/<token_id>`
+- `POST /api/service-accounts/<service_account_id>/tokens/<token_id>/rotate`
 - `POST /api/service-accounts/<service_account_id>/disable`
+- `GET|POST /api/profile/orchestrator-tokens`
+- `PATCH|DELETE /api/profile/orchestrator-tokens/<token_id>`
+- `POST /api/profile/orchestrator-tokens/<token_id>/rotate`
+- `GET /api/admin/token-audit` (platform admins)
 - `GET|POST /api/teams`
 - `GET /api/teams/<team_id>`
 - `POST /api/teams/<team_id>/invite`
@@ -326,6 +331,15 @@ Core runtime variables:
 - `CUSTOMERS_CORS_ORIGINS`
 - `CUSTOMERS_STATE_DIR`
 - `CUSTOMERS_SESSION_TTL`: browser session lifetime in seconds (default `2678400`, 31 days)
+- Token policy (G3; durations take seconds or an `s`/`m`/`h`/`d` suffix; see "Token lifetimes, scopes and the Bearer prefix"):
+  - `CUSTOMERS_SERVICE_ACCOUNT_TOKEN_DEFAULT_TTL` (default `90d`)
+  - `CUSTOMERS_SERVICE_ACCOUNT_TOKEN_MAX_TTL` (default `365d`)
+  - `CUSTOMERS_ORCHESTRATOR_TOKEN_DEFAULT_TTL` (default `24h`)
+  - `CUSTOMERS_ORCHESTRATOR_TOKEN_MAX_TTL` (default `24h`)
+  - `CUSTOMERS_TOKEN_ROTATION_MAX_OVERLAP` (default `7d`)
+  - `CUSTOMERS_LEGACY_TOKEN_POLICY` = `warn` (default) or `deny`
+  - `CUSTOMERS_LEGACY_TOKEN_GRACE_UNTIL`: ISO-8601 date or date-time after which legacy tokens are refused
+  - `CUSTOMERS_REQUIRE_BEARER_PREFIX` (default `true`; `false` is a rollback switch only)
 - `CUSTOMERS_TRUSTED_PROXIES`: comma-separated CIDRs of every proxy hop that appends `X-Forwarded-For`, such as the ingress pod network and vega's address as the ingress sees it. Empty means ignore the header.
 - `CUSTOMERS_LOGIN_MAX_ATTEMPTS`: failed checks per account and client address (default `6`)
 - `CUSTOMERS_LOGIN_ACCOUNT_MAX_ATTEMPTS`: failed checks per account across all addresses (default `20`)
@@ -461,6 +475,58 @@ This release fixes IDPAY-G03, G05, G06, G07 and G08 from the 2026-11-29 estate a
    - A service account disabled through the API stays disabled across restarts. Re-enable it with `POST /api/service-accounts/<id>/disable` and `{"disabled": false}`.
    - A revoked bootstrap token value stays revoked. Rotate a bootstrap token by changing its value.
    - On the file store, bootstrap changes (display name, groups, flags) now apply on every start, as they do on PostgreSQL. Before this release the file store skipped them after the first boot.
+
+## Token lifetimes, scopes and the Bearer prefix (G3)
+
+Estate MCP plan M0, gap G3. Every value below is configurable; the defaults are proposals for the owner.
+
+| Token | Default lifetime | Maximum | Notes |
+|---|---|---|---|
+| Service-account token (`POST /api/service-accounts[/<id>/tokens]`) | 90 days | 365 days | `ttl_seconds` / `token_ttl_seconds` above the maximum → `400 token_ttl_exceeds_maximum`; `0` or negative → `400`. A token can no longer be issued without an expiry. |
+| Orchestrator (personal, AARNN client) token | 24 h | 24 h | Scoped; see below. |
+| Login access token | `CUSTOMERS_ACCESS_TOKEN_TTL` (12 h) | — | Unchanged. |
+
+**Rotation.** `POST /api/service-accounts/<id>/tokens/<token_id>/rotate` with optional `ttl_seconds`, `label` and `overlap_seconds`. It issues a new token and revokes the old one immediately. With `overlap_seconds` (up to `CUSTOMERS_TOKEN_ROTATION_MAX_OVERLAP`), the old token keeps working that long, so a service can roll to the new value without an outage. Only a manager of the account can rotate.
+
+**Scoped orchestrator tokens.** `POST /api/profile/orchestrator-tokens` takes `scopes`, either as `"aarnn:use gail:observe"`, `["aarnn:use"]` or `{"aarnn": "use"}`, with levels `observe`, `use` or `control`.
+- Every scope must be at or below what the user holds at issue time (`400 scope_exceeds_grant`). Without `scopes`, the token gets the user's current AARNN grant only; a user without AARNN access gets `400 scopes_required`.
+- On every request the token's identity is clamped to the lower of its scope and the user's current grant. Revoking a grant also narrows existing tokens.
+- A scoped token has no admin role and no group memberships. It is meant for other services through `/api/session` and `/api/authz/nginx`, and it cannot use Customers' own account, user or admin API.
+
+Expiry:
+- `expires_in_seconds` is strict: above the maximum → `400`.
+- The account page's older `expires_in_days` is clamped to the maximum, and its `0` gets the default; both return a `warnings` entry.
+- An edit (`PATCH`) may only bring an expiry forward. Extending a token means rotating it.
+
+**Bearer prefix.** Only `Authorization: Bearer <token>` is read (the scheme is case-insensitive). A bare value or another scheme is ignored, including for `CUSTOMERS_APP_TOKENS` on internal routes. `CUSTOMERS_REQUIRE_BEARER_PREFIX=false` restores bare values with a warning, as a rollback switch.
+
+**Legacy tokens and the grace mechanism.** A token issued before this release that breaks a rule is *legacy*. That means:
+- an access or service-account token with no expiry (every operator bootstrap token today);
+- an orchestrator token with no expiry or no scopes;
+- a service-account or orchestrator token whose remaining lifetime exceeds the maximum.
+
+How legacy tokens are treated:
+- `CUSTOMERS_LEGACY_TOKEN_POLICY=warn` (default): they keep working. Each one is logged once an hour with its id, kind, owner, label and reasons, never its value. `/api/session` shows the reasons in `credential.policy_warnings`.
+- `deny`: they are refused.
+- After `CUSTOMERS_LEGACY_TOKEN_GRACE_UNTIL` they are refused whatever the policy.
+
+`GET /api/admin/token-audit` lists every active non-compliant token (`?all=1` lists all) with id, owner, kind, label, bootstrap flag, dates and reasons. It never returns token values or hints.
+
+Every bearer identity in `/api/session` now carries `credential`: `kind`, `token_id`, `expires_at`, `policy_warnings` and, for orchestrator tokens, `scopes`/`scope`.
+
+**Bootstrap tokens** (`CUSTOMERS_BOOTSTRAP_ACCESS_TOKENS`, `CUSTOMERS_BOOTSTRAP_SERVICE_ACCOUNT_TOKENS`):
+- An item may set an absolute `expires_at` (ISO-8601). It always applies and is the recommended form.
+- `ttl_seconds` now counts from the first declaration and no longer slides forward on every restart.
+- Removing a token from the list does not revoke it. Revoke it through the API, or let the grace deadline end it.
+
+## Upgrade notes: token policy (G3)
+
+1. **Deploy as-is: nothing breaks.** Existing bootstrap and orchestrator tokens are legacy and keep working under the default `warn` policy. Every estate client already sends `Bearer `.
+2. **Find the legacy tokens.** Read the `legacy bearer token` log lines, or call `GET /api/admin/token-audit` as an admin.
+3. **Re-issue them with an expiry.** For each bootstrap service-account token, generate a new value, declare it with `expires_at`, roll the consuming service, then revoke the old row. Users rotate their AARNN tokens from the account page.
+4. **Set `CUSTOMERS_LEGACY_TOKEN_GRACE_UNTIL`**, then `CUSTOMERS_LEGACY_TOKEN_POLICY=deny` once the audit is empty.
+
+Rollback: revert the image. Tokens issued by this release keep working on older images, which ignore their scopes; so revert only together with revoking scoped tokens if their narrowing matters.
 
 ## Interoperability contract
 
