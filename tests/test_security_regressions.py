@@ -281,7 +281,9 @@ def test_g06_password_change_revokes_other_sessions_and_login_tokens(monkeypatch
     access = _login(app.test_client(), "bob", PW).get_json()["access_token"]
     current = app.test_client()
     assert _login(current, "bob", PW).status_code == 200
-    orchestrator = current.post("/api/profile/orchestrator-tokens", json={"label": "laptop"}).get_json()["token"]
+    orchestrator = current.post(
+        "/api/profile/orchestrator-tokens", json={"label": "laptop", "scopes": ["refiner:use"]}
+    ).get_json()["token"]
 
     new_pw = "Another password 456!"
     changed = current.post(
@@ -303,7 +305,9 @@ def test_g06_password_change_revokes_other_sessions_and_login_tokens(monkeypatch
 def test_g06_admin_reset_revokes_every_credential(monkeypatch, tmp_path):
     app, admin, bob = _admin_with_manager(monkeypatch, tmp_path)
     access = _login(app.test_client(), "bob", PW).get_json()["access_token"]
-    orchestrator = bob.post("/api/profile/orchestrator-tokens", json={"label": "laptop"}).get_json()["token"]
+    orchestrator = bob.post(
+        "/api/profile/orchestrator-tokens", json={"label": "laptop", "scopes": ["refiner:use"]}
+    ).get_json()["token"]
 
     temporary = "Temporary password 789!"
     reset = admin.post("/api/users/bob/password", json={"new_password": temporary, "confirm": temporary})
