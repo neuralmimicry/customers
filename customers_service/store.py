@@ -363,6 +363,35 @@ def _timestamp(value: Optional[dt.datetime]) -> Optional[str]:
     return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Sentinel for update_orchestrator: leave the expiry as it is.
+KEEP_EXPIRY: Any = object()
+
+# Upper bound on rows returned by list_active_bearer_tokens (admin audit).
+TOKEN_AUDIT_LIMIT = 10000
+
+
+def _bootstrap_expires_at(item: Dict[str, Any]) -> Optional[dt.datetime]:
+    """Absolute expiry of an operator-declared token (``expires_at``), if any.
+
+    Accepts ISO-8601 dates or date-times; naive values are UTC. A malformed
+    value is ignored (the token then counts as non-expiring, which the G3
+    legacy policy reports and can deny).
+    """
+    raw = item.get("expires_at")
+    if raw in (None, ""):
+        return None
+    cleaned = str(raw).strip()
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
@@ -634,6 +663,7 @@ class PostgresCentralStore:
                         token,
                         label=label,
                         ttl_seconds=int(ttl_seconds) if ttl_seconds not in (None, "") else None,
+                        expires_at=_bootstrap_expires_at(item),
                         meta=meta,
                     )
         raw_service_account_tokens = (
@@ -676,6 +706,7 @@ class PostgresCentralStore:
                 token,
                 label=label,
                 ttl_seconds=int(ttl_seconds) if ttl_seconds not in (None, "") else None,
+                expires_at=_bootstrap_expires_at(item),
                 meta=meta,
             )
 
@@ -2407,14 +2438,28 @@ class PostgresAccessTokenStore:
         meta: Optional[Dict[str, Any]] = None,
         one_time: bool = False,
         token: Optional[str] = None,
+        expires_at_override: Optional[dt.datetime] = None,
+        expiry_on_conflict: str = "replace",
     ) -> Dict[str, Any]:
+        """Insert a token, or update the row that already holds this value.
+
+        ``expiry_on_conflict`` decides the expiry of an existing row: ``replace``
+        (default) takes the new expiry when one is given, ``keep`` keeps an
+        existing expiry and only fills a missing one (so a bootstrap
+        ``ttl_seconds`` never slides forward on restart), ``set`` always takes
+        the new value (an operator's absolute ``expires_at``).
+        """
         username = str(username or "").strip()
         if not username:
             raise ValueError("username is required")
+        if expiry_on_conflict not in {"replace", "keep", "set"}:
+            raise ValueError("invalid expiry_on_conflict")
         raw_token = token or secrets.token_urlsafe(32)
         token_id = uuid.uuid4().hex
         expires_at = None
-        if ttl_seconds not in (None, ""):
+        if expires_at_override is not None:
+            expires_at = expires_at_override
+        elif ttl_seconds not in (None, ""):
             ttl_value = max(30, int(ttl_seconds))
             expires_at = dt.datetime.now(UTC) + dt.timedelta(seconds=ttl_value)
         with self.store.pool.connection() as conn:
@@ -2448,7 +2493,11 @@ class PostgresAccessTokenStore:
                         kind = EXCLUDED.kind,
                         token_hint = EXCLUDED.token_hint,
                         label = COALESCE(EXCLUDED.label, nm_auth_tokens.label),
-                        expires_at = COALESCE(EXCLUDED.expires_at, nm_auth_tokens.expires_at),
+                        expires_at = CASE %s::text
+                            WHEN 'set' THEN EXCLUDED.expires_at
+                            WHEN 'keep' THEN COALESCE(nm_auth_tokens.expires_at, EXCLUDED.expires_at)
+                            ELSE COALESCE(EXCLUDED.expires_at, nm_auth_tokens.expires_at)
+                        END,
                         -- A known token value never comes back to life: a revoked
                         -- bootstrap token stays revoked across restarts (IDPAY-G07).
                         disabled = nm_auth_tokens.disabled,
@@ -2466,6 +2515,7 @@ class PostgresAccessTokenStore:
                         expires_at,
                         bool(one_time),
                         _jsonb(meta),
+                        expiry_on_conflict,
                     ),
                 ).fetchone()
         return {
@@ -2475,8 +2525,9 @@ class PostgresAccessTokenStore:
             "token_hint": _token_hint(raw_token),
             "label": (row or {}).get("label") or label,
             "created_at": _timestamp((row or {}).get("created_at")) or _timestamp(dt.datetime.now(UTC)),
-            "expires_at": _timestamp((row or {}).get("expires_at")) or _timestamp(expires_at),
+            "expires_at": _timestamp((row or {}).get("expires_at")) if row else _timestamp(expires_at),
             "kind": (row or {}).get("kind") or kind,
+            "meta": dict(meta or {}),
         }
 
     def issue(
@@ -2506,6 +2557,7 @@ class PostgresAccessTokenStore:
         label: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
         meta: Optional[Dict[str, Any]] = None,
+        expires_at: Optional[dt.datetime] = None,
     ) -> Dict[str, Any]:
         """Declare an operator-supplied (bootstrap) access token.
 
@@ -2513,6 +2565,10 @@ class PostgresAccessTokenStore:
         disabled state (IDPAY-G07): rotate a bootstrap token by changing its
         value, never by re-enabling the old one. The row is marked
         ``meta.bootstrap`` so password changes leave it alone.
+
+        Expiry (G3): an absolute ``expires_at`` always applies. A relative
+        ``ttl_seconds`` counts from the first declaration and does not slide
+        forward on later restarts. With neither, an existing expiry is kept.
         """
         return self._issue(
             username,
@@ -2522,6 +2578,8 @@ class PostgresAccessTokenStore:
             meta={**dict(meta or {}), "bootstrap": True},
             one_time=False,
             token=token,
+            expires_at_override=expires_at,
+            expiry_on_conflict="set" if expires_at is not None else "keep",
         )
 
     def issue_session(
@@ -2740,27 +2798,38 @@ class PostgresAccessTokenStore:
         username: str,
         *,
         label: str,
-        ttl_seconds: Optional[int],
+        expires_at: Any = KEEP_EXPIRY,
     ) -> Optional[Dict[str, Any]]:
+        """Rename an orchestrator token and optionally set its expiry.
+
+        ``expires_at`` is a datetime, or ``KEEP_EXPIRY`` to leave it unchanged.
+        The caller enforces the G3 rule that an expiry may only move earlier.
+        """
         cleaned_id = str(token_id or "").strip()
         cleaned_user = str(username or "").strip()
         if not cleaned_id or not cleaned_user:
             return None
-        expires_at = None
-        if ttl_seconds not in (None, ""):
-            expires_at = dt.datetime.now(UTC) + dt.timedelta(seconds=max(30, int(ttl_seconds)))
-        with self.store.pool.connection() as conn:
-            with conn.transaction():
-                row = conn.execute(
+        if expires_at is KEEP_EXPIRY:
+            sql = """
+                    UPDATE nm_auth_tokens
+                    SET label = %s
+                    WHERE id = %s AND username = %s AND kind = 'orchestrator'
+                    RETURNING id, username, token_hint, label, created_at, expires_at,
+                              last_used_at, disabled, meta
                     """
+            params: tuple = (label, cleaned_id, cleaned_user)
+        else:
+            sql = """
                     UPDATE nm_auth_tokens
                     SET label = %s, expires_at = %s
                     WHERE id = %s AND username = %s AND kind = 'orchestrator'
                     RETURNING id, username, token_hint, label, created_at, expires_at,
                               last_used_at, disabled, meta
-                    """,
-                    (label, expires_at, cleaned_id, cleaned_user),
-                ).fetchone()
+                    """
+            params = (label, expires_at, cleaned_id, cleaned_user)
+        with self.store.pool.connection() as conn:
+            with conn.transaction():
+                row = conn.execute(sql, params).fetchone()
         if not row:
             return None
         return {
@@ -2792,6 +2861,56 @@ class PostgresAccessTokenStore:
                     (cleaned_id, cleaned_user),
                 ).fetchone()
         return bool(row)
+
+    def expire_access_token(self, token_id: str, expires_at: dt.datetime) -> bool:
+        """Bring an access token's expiry forward to ``expires_at`` (never later)."""
+        cleaned = str(token_id or "").strip()
+        if not cleaned:
+            return False
+        with self.store.pool.connection() as conn:
+            with conn.transaction():
+                row = conn.execute(
+                    """
+                    UPDATE nm_auth_tokens
+                    SET expires_at = LEAST(COALESCE(expires_at, %s), %s)
+                    WHERE id = %s AND kind = 'access' AND NOT disabled
+                    RETURNING id
+                    """,
+                    (expires_at, expires_at, cleaned),
+                ).fetchone()
+        return bool(row)
+
+    def list_active_bearer_tokens(self, limit: int = TOKEN_AUDIT_LIMIT) -> List[Dict[str, Any]]:
+        """Every usable bearer token (access and orchestrator), newest first. No values."""
+        with self.store.pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, username, kind, token_hint, label, created_at, expires_at,
+                       last_used_at, meta
+                FROM nm_auth_tokens
+                WHERE kind IN ('access', 'orchestrator')
+                  AND NOT disabled
+                  AND NOT one_time
+                  AND (expires_at IS NULL OR expires_at > NOW())
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+        return [
+            {
+                "id": row.get("id"),
+                "user": row.get("username"),
+                "kind": row.get("kind"),
+                "token_hint": row.get("token_hint"),
+                "label": row.get("label"),
+                "created_at": _timestamp(row.get("created_at")),
+                "expires_at": _timestamp(row.get("expires_at")),
+                "last_used_at": _timestamp(row.get("last_used_at")),
+                "meta": row.get("meta") if isinstance(row.get("meta"), dict) else {},
+            }
+            for row in rows or []
+        ]
 
     def revoke(self, token_id: str) -> bool:
         cleaned = str(token_id or "").strip()
@@ -4577,15 +4696,22 @@ class FileTokenStore:
         meta: Optional[Dict[str, Any]] = None,
         one_time: bool = False,
         token: Optional[str] = None,
+        expires_at_override: Optional[dt.datetime] = None,
+        expiry_on_conflict: str = "replace",
     ) -> Dict[str, Any]:
+        """See :meth:`PostgresAccessTokenStore._issue` for ``expiry_on_conflict``."""
         username = str(username or "").strip()
         if not username:
             raise ValueError("username is required")
+        if expiry_on_conflict not in {"replace", "keep", "set"}:
+            raise ValueError("invalid expiry_on_conflict")
         raw_token = token or secrets.token_urlsafe(32)
         token_id = uuid.uuid4().hex
         now = self._now()
         expires_at = None
-        if ttl_seconds not in (None, ""):
+        if expires_at_override is not None:
+            expires_at = expires_at_override
+        elif ttl_seconds not in (None, ""):
             expires_at = now + dt.timedelta(seconds=max(30, int(ttl_seconds)))
         entry = {
             "id": token_id,
@@ -4613,7 +4739,10 @@ class FileTokenStore:
                     entry["last_used_at"] = existing.get("last_used_at")
                     entry["disabled"] = bool(existing.get("disabled"))
                     entry["label"] = label if label is not None else existing.get("label")
-                    entry["expires_at"] = entry["expires_at"] or existing.get("expires_at")
+                    if expiry_on_conflict == "keep":
+                        entry["expires_at"] = existing.get("expires_at") or entry["expires_at"]
+                    elif expiry_on_conflict == "replace":
+                        entry["expires_at"] = entry["expires_at"] or existing.get("expires_at")
                     tokens[idx] = entry
                     replaced = True
                     break
@@ -4630,6 +4759,7 @@ class FileTokenStore:
             "created_at": entry["created_at"],
             "expires_at": entry["expires_at"],
             "kind": kind,
+            "meta": dict(entry.get("meta") or {}),
         }
 
     def issue(
@@ -4676,11 +4806,13 @@ class FileTokenStore:
         label: Optional[str] = None,
         ttl_seconds: Optional[int] = None,
         meta: Optional[Dict[str, Any]] = None,
+        expires_at: Optional[dt.datetime] = None,
     ) -> Dict[str, Any]:
         """Declare an operator-supplied (bootstrap) access token.
 
         Matches :meth:`PostgresAccessTokenStore.ensure_token`: a revoked value
-        stays revoked across restarts, and the row is marked ``meta.bootstrap``.
+        stays revoked across restarts, the row is marked ``meta.bootstrap``, and
+        the expiry rules are the same.
         """
         return self._issue(
             username,
@@ -4689,6 +4821,8 @@ class FileTokenStore:
             ttl_seconds=ttl_seconds,
             meta={**dict(meta or {}), "bootstrap": True},
             token=token,
+            expires_at_override=expires_at,
+            expiry_on_conflict="set" if expires_at is not None else "keep",
         )
 
     def issue_session(
@@ -4864,15 +4998,13 @@ class FileTokenStore:
         username: str,
         *,
         label: str,
-        ttl_seconds: Optional[int],
+        expires_at: Any = KEEP_EXPIRY,
     ) -> Optional[Dict[str, Any]]:
+        """See :meth:`PostgresAccessTokenStore.update_orchestrator`."""
         cleaned_id = str(token_id or "").strip()
         cleaned_user = str(username or "").strip()
         if not cleaned_id or not cleaned_user:
             return None
-        expires_at = None
-        if ttl_seconds not in (None, ""):
-            expires_at = self._now() + dt.timedelta(seconds=max(30, int(ttl_seconds)))
         with self.lock:
             tokens = [item for item in self.data.get("tokens", []) if isinstance(item, dict)]
             for entry in tokens:
@@ -4882,7 +5014,8 @@ class FileTokenStore:
                     and entry.get("kind") == "orchestrator"
                 ):
                     entry["label"] = label
-                    entry["expires_at"] = _timestamp(expires_at)
+                    if expires_at is not KEEP_EXPIRY:
+                        entry["expires_at"] = _timestamp(expires_at)
                     entry["updated_at"] = _timestamp(self._now())
                     self.data["tokens"] = tokens
                     self._write()
@@ -4920,6 +5053,53 @@ class FileTokenStore:
                     self._write()
                     return True
         return False
+
+    def expire_access_token(self, token_id: str, expires_at: dt.datetime) -> bool:
+        """Bring an access token's expiry forward to ``expires_at`` (never later)."""
+        cleaned = str(token_id or "").strip()
+        if not cleaned:
+            return False
+        with self.lock:
+            tokens = [item for item in self.data.get("tokens", []) if isinstance(item, dict)]
+            for entry in tokens:
+                if entry.get("id") != cleaned or entry.get("kind") != "access" or entry.get("disabled"):
+                    continue
+                current = entry.get("expires_at")
+                target = _timestamp(expires_at)
+                if not current or (target and str(target) < str(current)):
+                    entry["expires_at"] = target
+                entry["updated_at"] = _timestamp(self._now())
+                self.data["tokens"] = tokens
+                self._write()
+                return True
+        return False
+
+    def list_active_bearer_tokens(self, limit: int = TOKEN_AUDIT_LIMIT) -> List[Dict[str, Any]]:
+        """Every usable bearer token (access and orchestrator), newest first. No values."""
+        now = self._now()
+        with self.lock:
+            tokens = [item for item in self.data.get("tokens", []) if isinstance(item, dict)]
+        rows: List[Dict[str, Any]] = []
+        for entry in tokens:
+            if entry.get("kind") not in {"access", "orchestrator"}:
+                continue
+            if entry.get("disabled") or entry.get("one_time") or self._entry_expired(entry, now):
+                continue
+            rows.append(
+                {
+                    "id": entry.get("id"),
+                    "user": entry.get("username"),
+                    "kind": entry.get("kind"),
+                    "token_hint": entry.get("token_hint"),
+                    "label": entry.get("label"),
+                    "created_at": entry.get("created_at"),
+                    "expires_at": entry.get("expires_at"),
+                    "last_used_at": entry.get("last_used_at"),
+                    "meta": dict(entry.get("meta") or {}),
+                }
+            )
+        rows.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+        return rows[: max(1, int(limit))]
 
     def revoke(self, token_id: str) -> bool:
         cleaned = str(token_id or "").strip()
@@ -5173,6 +5353,7 @@ class FileStoreBundle:
                         token,
                         label=label,
                         ttl_seconds=int(ttl_seconds) if ttl_seconds not in (None, "") else None,
+                        expires_at=_bootstrap_expires_at(item),
                         meta=meta,
                     )
         raw_service_account_tokens = (
@@ -5215,6 +5396,7 @@ class FileStoreBundle:
                 token,
                 label=label,
                 ttl_seconds=int(ttl_seconds) if ttl_seconds not in (None, "") else None,
+                expires_at=_bootstrap_expires_at(item),
                 meta=meta,
             )
 

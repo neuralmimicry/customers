@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import datetime as dt
 import os
+import re
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version as package_version
 from typing import Dict, List, Optional
@@ -32,6 +34,42 @@ def env_int(*names: str, default: int) -> int:
         return int(raw)
     except Exception:
         return default
+
+
+_DURATION_RE = re.compile(r"^\s*(\d+)\s*([smhd]?)\s*$", re.IGNORECASE)
+_DURATION_UNITS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_duration_seconds(raw: str) -> int:
+    """Parse ``"86400"``, ``"90d"``, ``"24h"``, ``"30m"`` or ``"45s"`` into seconds."""
+    match = _DURATION_RE.match(str(raw or ""))
+    if not match:
+        raise ValueError(f"invalid duration: {raw!r}")
+    return int(match.group(1)) * _DURATION_UNITS[match.group(2).lower()]
+
+
+def env_duration(*names: str, default: int) -> int:
+    """A duration setting; a malformed value stops start-up instead of guessing."""
+    raw = env_first(*names, default="")
+    if not raw:
+        return default
+    try:
+        return parse_duration_seconds(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"{names[0]}: {exc}") from exc
+
+
+def parse_utc_instant(raw: str) -> dt.datetime:
+    """Parse an ISO-8601 date or date-time; naive values are UTC."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        raise ValueError("empty timestamp")
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    parsed = dt.datetime.fromisoformat(cleaned)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
 
 
 def env_list(*names: str) -> List[str]:
@@ -75,6 +113,18 @@ DEFAULT_RESERVED_SERVICE_KEYS = (
     "gail",
     "tracey",
 )
+
+
+# Token lifetime defaults (estate MCP plan M0, G3). The owner chooses the final
+# values; every one is configurable through the environment variable named in
+# Settings.from_env. Durations accept seconds or an s/m/h/d suffix.
+DEFAULT_SERVICE_ACCOUNT_TOKEN_TTL_SECONDS = 90 * 86400
+MAX_SERVICE_ACCOUNT_TOKEN_TTL_SECONDS = 365 * 86400
+DEFAULT_ORCHESTRATOR_TOKEN_TTL_SECONDS = 24 * 3600
+MAX_ORCHESTRATOR_TOKEN_TTL_SECONDS = 24 * 3600
+MAX_TOKEN_ROTATION_OVERLAP_SECONDS = 7 * 86400
+
+LEGACY_TOKEN_POLICIES = ("warn", "deny")
 
 
 def _default_service_version() -> str:
@@ -156,6 +206,24 @@ class Settings:
     # Service keys that name internal platform services. Only admins may bind a
     # service account to one of these (the app-token names are always included).
     reserved_service_keys: List[str] = field(default_factory=list)
+    # Service-account bearer tokens: lifetime when the caller names none, and
+    # the longest a caller may ask for (G3).
+    service_account_token_default_ttl_seconds: int = DEFAULT_SERVICE_ACCOUNT_TOKEN_TTL_SECONDS
+    service_account_token_max_ttl_seconds: int = MAX_SERVICE_ACCOUNT_TOKEN_TTL_SECONDS
+    # Scoped orchestrator (personal) tokens: always expire, never longer than this.
+    orchestrator_token_default_ttl_seconds: int = DEFAULT_ORCHESTRATOR_TOKEN_TTL_SECONDS
+    orchestrator_token_max_ttl_seconds: int = MAX_ORCHESTRATOR_TOKEN_TTL_SECONDS
+    # How long a rotated service-account token may keep working next to its
+    # replacement, so a service can roll without an outage.
+    token_rotation_max_overlap_seconds: int = MAX_TOKEN_ROTATION_OVERLAP_SECONDS
+    # Tokens issued before G3 (no expiry, unscoped orchestrator tokens, or a
+    # lifetime above the maximum): "warn" accepts and logs them, "deny" refuses
+    # them. After legacy_token_grace_until they are refused whatever the policy.
+    legacy_token_policy: str = "warn"
+    legacy_token_grace_until: Optional[dt.datetime] = None
+    # Accept only "Authorization: Bearer <token>". Turning this off is a
+    # rollback switch that also accepts a bare token value.
+    require_bearer_prefix: bool = True
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -186,6 +254,49 @@ class Settings:
             "NM_OIDC_EXCHANGE_ENABLED",
             default=oidc_enabled,
         )
+
+        service_account_max_ttl = max(
+            300,
+            env_duration("CUSTOMERS_SERVICE_ACCOUNT_TOKEN_MAX_TTL", default=MAX_SERVICE_ACCOUNT_TOKEN_TTL_SECONDS),
+        )
+        service_account_default_ttl = min(
+            service_account_max_ttl,
+            max(
+                300,
+                env_duration(
+                    "CUSTOMERS_SERVICE_ACCOUNT_TOKEN_DEFAULT_TTL",
+                    default=DEFAULT_SERVICE_ACCOUNT_TOKEN_TTL_SECONDS,
+                ),
+            ),
+        )
+        orchestrator_max_ttl = max(
+            300,
+            env_duration("CUSTOMERS_ORCHESTRATOR_TOKEN_MAX_TTL", default=MAX_ORCHESTRATOR_TOKEN_TTL_SECONDS),
+        )
+        orchestrator_default_ttl = min(
+            orchestrator_max_ttl,
+            max(
+                300,
+                env_duration(
+                    "CUSTOMERS_ORCHESTRATOR_TOKEN_DEFAULT_TTL",
+                    default=DEFAULT_ORCHESTRATOR_TOKEN_TTL_SECONDS,
+                ),
+            ),
+        )
+        legacy_token_policy = env_first("CUSTOMERS_LEGACY_TOKEN_POLICY", default="warn").lower()
+        if legacy_token_policy not in LEGACY_TOKEN_POLICIES:
+            raise RuntimeError(
+                "CUSTOMERS_LEGACY_TOKEN_POLICY must be one of: " + ", ".join(LEGACY_TOKEN_POLICIES)
+            )
+        raw_grace_until = env_first("CUSTOMERS_LEGACY_TOKEN_GRACE_UNTIL")
+        legacy_token_grace_until: Optional[dt.datetime] = None
+        if raw_grace_until:
+            try:
+                legacy_token_grace_until = parse_utc_instant(raw_grace_until)
+            except ValueError as exc:
+                raise RuntimeError(
+                    "CUSTOMERS_LEGACY_TOKEN_GRACE_UNTIL must be an ISO-8601 date or date-time"
+                ) from exc
 
         return cls(
             service_name=env_first("CUSTOMERS_SERVICE_NAME", default="customers"),
@@ -259,4 +370,15 @@ class Settings:
                     or list(DEFAULT_RESERVED_SERVICE_KEYS)
                 )
             ],
+            service_account_token_default_ttl_seconds=service_account_default_ttl,
+            service_account_token_max_ttl_seconds=service_account_max_ttl,
+            orchestrator_token_default_ttl_seconds=orchestrator_default_ttl,
+            orchestrator_token_max_ttl_seconds=orchestrator_max_ttl,
+            token_rotation_max_overlap_seconds=max(
+                0,
+                env_duration("CUSTOMERS_TOKEN_ROTATION_MAX_OVERLAP", default=MAX_TOKEN_ROTATION_OVERLAP_SECONDS),
+            ),
+            legacy_token_policy=legacy_token_policy,
+            legacy_token_grace_until=legacy_token_grace_until,
+            require_bearer_prefix=env_bool("CUSTOMERS_REQUIRE_BEARER_PREFIX", default=True),
         )

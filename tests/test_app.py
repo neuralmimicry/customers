@@ -970,6 +970,12 @@ def test_profile_orchestrator_token_lifecycle_and_bearer_auth(monkeypatch, tmp_p
     assert token
     assert create_payload["token_record"]["label"] == "Laptop AARNN"
     assert create_payload["token_record"]["status"] == "active"
+    # G3: the account page's 30 days is clamped to the 24 h maximum, and a
+    # request without scopes gets the user's AARNN grant only.
+    assert create_payload["warnings"] == ["expiry_clamped_to_maximum"]
+    created_expiry = create_payload["token_record"]["expires_at"]
+    assert created_expiry is not None
+    assert create_payload["token_record"]["scope"] == "aarnn:control"
 
     listed = client.get("/api/profile/orchestrator-tokens").get_json()["tokens"]
     assert listed[0]["id"] == token_id
@@ -989,7 +995,8 @@ def test_profile_orchestrator_token_lifecycle_and_bearer_auth(monkeypatch, tmp_p
     )
     assert update_response.status_code == 200
     assert update_response.get_json()["token_record"]["label"] == "Renamed laptop"
-    assert update_response.get_json()["token_record"]["expires_at"] is None
+    # "0 days" no longer means "never expires": the expiry stays as it was.
+    assert update_response.get_json()["token_record"]["expires_at"] == created_expiry
 
     rotate_response = client.post(
         f"/api/profile/orchestrator-tokens/{token_id}/rotate",
