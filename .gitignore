@@ -43,3 +43,6 @@ instance/
 # Editor settings
 .idea/
 .vscode/
+
+# Private site list of scripts/qa/check_internal_hosts.py
+/.internal-hosts
