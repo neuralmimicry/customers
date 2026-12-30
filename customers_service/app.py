@@ -103,6 +103,10 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 _OIDC_CACHE: Dict[str, Any] = {"config_ts": 0.0, "jwks_ts": 0.0, "config": None, "jwks": None}
 _OIDC_CACHE_LOCK = threading.Lock()
+_OIDC_JWKS_REFRESH_LOCK = threading.Lock()
+# An unknown key ID makes the service fetch the provider's key set again, so a
+# key rotation does not have to wait for the cache. At most once per interval.
+_OIDC_JWKS_REFRESH_INTERVAL_SEC = 60.0
 _IDENTITY_CACHE_KEY = "_nm_current_identity"
 _IDENTITY_CACHE_MISS = object()
 _BROWSER_SESSION_CACHE_KEY = "_nm_browser_session_user"
@@ -548,6 +552,10 @@ def _oidc_jwks(
                 return _oidc_cache_write("jwks", "jwks_ts", data)
         except Exception:
             pass
+    return _fetch_oidc_jwks(config)
+
+
+def _fetch_oidc_jwks(config: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     config = config or _oidc_discovery()
     if not config:
         return None
@@ -567,6 +575,58 @@ def _oidc_jwks(
     return _oidc_cache_write("jwks", "jwks_ts", data)
 
 
+def _find_jwk(jwks: Optional[Dict[str, Any]], kid: Any) -> Optional[Dict[str, Any]]:
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if not isinstance(keys, list):
+        return None
+    return next((item for item in keys if isinstance(item, dict) and item.get("kid") == kid), None)
+
+
+def _refresh_jwk(kid: Any, *, config: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Look ``kid`` up in a freshly fetched key set, at most once per interval."""
+    with _OIDC_JWKS_REFRESH_LOCK:
+        with _OIDC_CACHE_LOCK:
+            cached = _OIDC_CACHE.get("jwks")
+            last_fetch = max(
+                float(_OIDC_CACHE.get("jwks_ts", 0.0)),
+                float(_OIDC_CACHE.get("jwks_refresh_ts", 0.0)),
+            )
+        # Another request may have fetched the new key while this one waited.
+        jwk = _find_jwk(cached, kid)
+        now = time.time()
+        if jwk or now - last_fetch < _OIDC_JWKS_REFRESH_INTERVAL_SEC:
+            return jwk
+        with _OIDC_CACHE_LOCK:
+            # Set before the request, so a failed fetch counts as well.
+            _OIDC_CACHE["jwks_refresh_ts"] = now
+        return _find_jwk(_fetch_oidc_jwks(config), kid)
+
+
+def _require_oidc_claims(payload: Dict[str, Any], *, settings: Settings, nonce: Optional[str]) -> None:
+    """Refuse a token unless it names this issuer and audience and has not expired.
+
+    A missing claim, a claim of the wrong type and a missing setting are all
+    refused. ``nonce`` is ``None`` when the caller did not start the login here.
+    """
+    expected_issuer = settings.oidc_issuer.rstrip("/")
+    issuer = payload.get("iss")
+    if not expected_issuer or not isinstance(issuer, str) or issuer.rstrip("/") != expected_issuer:
+        raise RuntimeError("oidc_issuer_mismatch")
+    allowed_audiences = {item for item in (settings.oidc_client_id, *settings.oidc_allowed_audiences) if item}
+    audience = payload.get("aud")
+    audiences = audience if isinstance(audience, list) else [audience]
+    if not any(isinstance(item, str) and item in allowed_audiences for item in audiences):
+        raise RuntimeError("oidc_audience_mismatch")
+    exp = payload.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        raise RuntimeError("oidc_token_expired")
+    # Written so that NaN, which Python's JSON parser accepts, is refused too.
+    if not (time.time() - settings.oidc_jwt_leeway <= exp < float("inf")):
+        raise RuntimeError("oidc_token_expired")
+    if nonce is not None and (not nonce or payload.get("nonce") != nonce):
+        raise RuntimeError("oidc_nonce_mismatch")
+
+
 def _verify_jwt(
     token: str,
     *,
@@ -584,9 +644,12 @@ def _verify_jwt(
         if not isinstance(keys, list) or not keys:
             raise RuntimeError("jwks_missing")
         kid = header.get("kid")
-        jwk = next((item for item in keys if item.get("kid") == kid), None) if kid else None
-        if not jwk:
+        if kid is None:
             jwk = keys[0]
+        else:
+            jwk = _find_jwk(jwks, kid) or _refresh_jwk(kid, config=config)
+            if not jwk:
+                raise RuntimeError("unknown_jwks_key")
         public_key = _jwk_to_public_key(jwk)
         if not public_key:
             raise RuntimeError("unsupported_jwks_key")
@@ -594,25 +657,7 @@ def _verify_jwt(
         from cryptography.hazmat.primitives.asymmetric import padding
 
         public_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
-    now = int(time.time())
-    issuer = payload.get("iss")
-    if issuer and str(issuer).rstrip("/") != settings.oidc_issuer.rstrip("/"):
-        raise RuntimeError("oidc_issuer_mismatch")
-    allowed_audiences = {settings.oidc_client_id} if settings.oidc_client_id else set()
-    allowed_audiences.update({item for item in settings.oidc_allowed_audiences if item})
-    audience = payload.get("aud")
-    if isinstance(audience, list):
-        if allowed_audiences and not any(item in allowed_audiences for item in audience):
-            raise RuntimeError("oidc_audience_mismatch")
-    elif audience and allowed_audiences and audience not in allowed_audiences:
-        raise RuntimeError("oidc_audience_mismatch")
-    exp = payload.get("exp")
-    if exp and (now - settings.oidc_jwt_leeway) > int(exp):
-        raise RuntimeError("oidc_token_expired")
-    if nonce is not None:
-        token_nonce = payload.get("nonce")
-        if token_nonce and token_nonce != nonce:
-            raise RuntimeError("oidc_nonce_mismatch")
+    _require_oidc_claims(payload, settings=settings, nonce=nonce)
     return payload
 
 
@@ -2578,17 +2623,21 @@ def create_app() -> Flask:
         session["oidc_state"] = state
         session["oidc_nonce"] = nonce
         session["oidc_code_verifier"] = code_verifier
-        params = {
-            "response_type": "code",
-            "client_id": settings.oidc_client_id,
-            "redirect_uri": _oidc_redirect_uri(),
-            "scope": settings.oidc_scope,
-            "state": state,
-            "nonce": nonce,
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-        }
-        params.update(_parse_kv_params(settings.oidc_extra_params))
+        # The configured extras come first, so they cannot replace a value the
+        # callback checks.
+        params = _parse_kv_params(settings.oidc_extra_params)
+        params.update(
+            {
+                "response_type": "code",
+                "client_id": settings.oidc_client_id,
+                "redirect_uri": _oidc_redirect_uri(),
+                "scope": settings.oidc_scope,
+                "state": state,
+                "nonce": nonce,
+                "code_challenge": code_challenge,
+                "code_challenge_method": "S256",
+            }
+        )
         return redirect(auth_endpoint + "?" + urlencode(params), code=302)
 
     @app.route("/oidc/callback")
@@ -2646,7 +2695,7 @@ def create_app() -> Flask:
         try:
             claims = _verify_jwt(
                 id_token,
-                nonce=session.get("oidc_nonce"),
+                nonce=str(session.get("oidc_nonce") or ""),
                 config=config,
                 jwks_future=jwks_future,
             )
