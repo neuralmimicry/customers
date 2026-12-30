@@ -61,6 +61,7 @@ from .auth_security import (
     verify_totp_code,
 )
 from .config import Settings
+from .identity_assertion import HEADER as IDENTITY_ASSERTION_HEADER, AssertionSigner
 from .login_security import LoginThrottle, TrustedProxies
 from .nmchain_client import NmChainClient
 from .store import (
@@ -2330,6 +2331,11 @@ def create_app() -> Flask:
     app.extensions["nm_settings"] = settings
     app.extensions["nm_store"] = store
     app.extensions["nm_trusted_proxies"] = TrustedProxies(settings.trusted_proxies)
+    app.extensions["nm_assertion_signer"] = AssertionSigner.from_settings(
+        settings.authz_assertion_keys,
+        settings.authz_assertion_active_key_id,
+        settings.authz_assertion_ttl_seconds,
+    )
     app.extensions["nm_mfa_cipher"] = MfaSecretCipher(
         mfa_keys=settings.mfa_encryption_keys,
         legacy_secret_keys=settings.mfa_legacy_secret_keys,
@@ -2945,6 +2951,14 @@ def create_app() -> Flask:
         response.headers["Cache-Control"] = "no-store"
         user = str(identity.get("user") or "").strip()
         response.headers["X-Auth-Request-User"] = user
+        # A service behind the ingress can check this instead of trusting the
+        # bare header, which anything that bypasses the ingress could send.
+        # Only a service-scoped answer carries one: its audience is that service.
+        signer = current_app.extensions.get("nm_assertion_signer")
+        if signer is not None and requirement is not None and user:
+            response.headers[IDENTITY_ASSERTION_HEADER] = signer.sign(
+                user=user, audience=requirement[0], level=requirement[1]
+            )
         role = str(identity.get("role") or "").strip()
         if role:
             response.headers["X-Auth-Request-Role"] = role
