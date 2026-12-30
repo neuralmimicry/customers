@@ -57,6 +57,7 @@ class _Provider:
         self.key_set_requests = 0
         self.key_set_available = True
         self.id_token = ""
+        self.userinfo = {}
 
     def get(self, url, **_kwargs):
         if url.endswith("/.well-known/openid-configuration"):
@@ -65,9 +66,12 @@ class _Provider:
                     "issuer": ISSUER,
                     "authorization_endpoint": f"{ISSUER}/authorize",
                     "token_endpoint": f"{ISSUER}/token",
+                    "userinfo_endpoint": f"{ISSUER}/userinfo",
                     "jwks_uri": f"{ISSUER}/keys",
                 }
             )
+        if url == f"{ISSUER}/userinfo":
+            return _Response(self.userinfo)
         assert url == f"{ISSUER}/keys"
         self.key_set_requests += 1
         if not self.key_set_available:
@@ -243,6 +247,23 @@ def test_failed_key_refresh_counts_towards_the_limit(build_client, provider, clo
     assert provider.key_set_requests == 2
     # The keys fetched before the failure still work.
     assert _exchange(client, provider.sign()).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("userinfo", "expected"),
+    [
+        pytest.param({"sub": "subject-1", "email": "new@example.test"}, "new@example.test", id="same person"),
+        pytest.param({"sub": "subject-2", "email": "new@example.test"}, "subject-1", id="another person"),
+        pytest.param({"email": "new@example.test"}, "subject-1", id="no subject"),
+    ],
+)
+def test_userinfo_counts_only_for_the_same_subject(build_client, provider, userinfo, expected):
+    client = build_client()
+    provider.userinfo = userinfo
+    token = provider.sign(email=MISSING)
+    response = client.post("/api/oidc/exchange", json={"id_token": token, "access_token": "access-1"})
+    assert response.status_code == 200, response.get_json()
+    assert client.get("/api/session").get_json()["user"] == expected
 
 
 def _start_login(client):
