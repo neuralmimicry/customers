@@ -521,8 +521,6 @@ def _oidc_discovery() -> Optional[Dict[str, Any]]:
 
 def _oidc_prefetch_jwks(config: Optional[Dict[str, Any]]) -> Optional[concurrent.futures.Future[Any]]:
     settings = _settings()
-    if settings.oidc_skip_jwt_verify:
-        return None
     if _oidc_cache_read("jwks", "jwks_ts", settings.oidc_discovery_ttl):
         return None
     config = config or _oidc_discovery()
@@ -636,27 +634,26 @@ def _verify_jwt(
 ) -> Dict[str, Any]:
     settings = _settings()
     header, payload, signature, signing_input = _parse_jwt(token)
-    if not settings.oidc_skip_jwt_verify:
-        if header.get("alg") != "RS256":
-            raise RuntimeError("unsupported_jwt_algorithm")
-        jwks = _oidc_jwks(config=config, prefetched_response=jwks_future) or {}
-        keys = jwks.get("keys") if isinstance(jwks, dict) else None
-        if not isinstance(keys, list) or not keys:
-            raise RuntimeError("jwks_missing")
-        kid = header.get("kid")
-        if kid is None:
-            jwk = keys[0]
-        else:
-            jwk = _find_jwk(jwks, kid) or _refresh_jwk(kid, config=config)
-            if not jwk:
-                raise RuntimeError("unknown_jwks_key")
-        public_key = _jwk_to_public_key(jwk)
-        if not public_key:
-            raise RuntimeError("unsupported_jwks_key")
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import padding
+    if header.get("alg") != "RS256":
+        raise RuntimeError("unsupported_jwt_algorithm")
+    jwks = _oidc_jwks(config=config, prefetched_response=jwks_future) or {}
+    keys = jwks.get("keys") if isinstance(jwks, dict) else None
+    if not isinstance(keys, list) or not keys:
+        raise RuntimeError("jwks_missing")
+    kid = header.get("kid")
+    if kid is None:
+        jwk = keys[0]
+    else:
+        jwk = _find_jwk(jwks, kid) or _refresh_jwk(kid, config=config)
+        if not jwk:
+            raise RuntimeError("unknown_jwks_key")
+    public_key = _jwk_to_public_key(jwk)
+    if not public_key:
+        raise RuntimeError("unsupported_jwks_key")
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
 
-        public_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
+    public_key.verify(signature, signing_input, padding.PKCS1v15(), hashes.SHA256())
     _require_oidc_claims(payload, settings=settings, nonce=nonce)
     return payload
 

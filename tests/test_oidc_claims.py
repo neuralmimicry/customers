@@ -198,6 +198,12 @@ def test_unknown_key_id_is_refused(build_client, provider):
     _assert_refused(build_client(), provider.sign(kid="not-published"))
 
 
+@pytest.mark.parametrize("setting", ["CUSTOMERS_OIDC_SKIP_JWT_VERIFY", "NM_OIDC_SKIP_JWT_VERIFY"])
+def test_no_setting_turns_off_the_signature_check(build_client, provider, setting):
+    client = build_client(**{setting: "1"})
+    _assert_refused(client, provider.sign(key="key-2", kid="key-1"))
+
+
 @pytest.fixture
 def clock(monkeypatch):
     """Move the service's clock forward by a little over the refresh interval of a minute."""

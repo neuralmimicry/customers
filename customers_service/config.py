@@ -167,7 +167,6 @@ class Settings:
     oidc_admin_groups: List[str]
     oidc_discovery_ttl: int
     oidc_jwt_leeway: int
-    oidc_skip_jwt_verify: bool
     oidc_use_userinfo: bool
     oidc_button_label: str
     oidc_require_config: bool
@@ -330,7 +329,6 @@ class Settings:
             oidc_admin_groups=env_list("CUSTOMERS_OIDC_ADMIN_GROUPS", "NM_OIDC_ADMIN_GROUPS"),
             oidc_discovery_ttl=max(60, env_int("CUSTOMERS_OIDC_DISCOVERY_TTL", default=3600)),
             oidc_jwt_leeway=max(0, env_int("CUSTOMERS_OIDC_JWT_LEEWAY", default=120)),
-            oidc_skip_jwt_verify=env_bool("CUSTOMERS_OIDC_SKIP_JWT_VERIFY", "NM_OIDC_SKIP_JWT_VERIFY", default=False),
             oidc_use_userinfo=env_bool("CUSTOMERS_OIDC_USE_USERINFO", "NM_OIDC_USE_USERINFO", default=False),
             oidc_button_label=env_first("CUSTOMERS_OIDC_BUTTON_LABEL", "NM_OIDC_BUTTON_LABEL", default="Sign in with SSO"),
             oidc_require_config=env_bool("CUSTOMERS_OIDC_REQUIRE_CONFIG", "NM_OIDC_REQUIRE_CONFIG", default=True),
