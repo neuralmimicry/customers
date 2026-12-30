@@ -24,8 +24,8 @@ What is flagged:
     a public IPv4 or IPv6 address of the site, anything else an extended regular
     expression. The list is read from an untracked .internal-hosts file at the repository
     root (see .internal-hosts.example), from ~/.config/check-internal-hosts/site (one file
-    for all checkouts) and from the INTERNAL_HOST_PATTERNS environment variable (a secret
-    in CI). A run without a list says so.
+    for all checkouts, also on a CI runner's own host) and from the INTERNAL_HOST_PATTERNS
+    environment variable. A run without a list says so.
 
 The denylist is hashed so that this public repository does not list the estate in plain
 text. The hashes are NOT a secret: a short host name is recovered from its sha256 by a
@@ -36,9 +36,9 @@ values: a plain hash is reversed in seconds, a salt does not help because it wou
 published next to the hash, a slow hash only makes the search a matter of rented hardware
 (hours for one provider block), and a hash cut short enough to be ambiguous
 leaves few enough candidates to try them all. They live in the private site list only. So:
-  - a run without the list (a fork, a bot's pull request) does NOT check public addresses;
+  - a run on a machine without the list does NOT check public addresses;
   - a public log must not confirm which address is on the list, so a match prints neither
-    its file nor its line; run the same command with --show locally to see it.
+    its file nor its line. A maintainer who has the list repeats the command with --show.
 
 Tokens are runs of [a-z0-9] in the lower-cased text, so "Node-AB01_x" yields "node",
 "ab01" and "x". To add a name, append the output of `--hash NAME` and keep the file sorted.
@@ -80,6 +80,10 @@ ANY4 = re.compile(r"(?<![\d.])(\d{1,3})(?:\s*,\s*|[._-])(\d{1,3})(?:\s*,\s*|[._-
                   r"(?:\s*,\s*|[._-])(\d{1,3})(?!\d)")
 ANY6 = re.compile(r"(?<![\w:.])[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7}(?![\w:])")
 SITE = "entry of the private site list"
+HIDDEN = """{n} finding(s) come from the private site list. This log does not say what matched or where.
+To see it, a maintainer checks out this commit on a machine that has the list in
+~/.config/check-internal-hosts/site and runs:
+    python3 scripts/qa/check_internal_hosts.py {args}"""
 HOME = re.compile(r"(?:^|(?<=[\s\"'`=:(\[,;|>]))/(?:home|Users)/([A-Za-z_][\w.-]*)")
 TOKEN = re.compile(r"[a-z0-9]+")
 # A \n, \t, \r or \b escape in a string or a regular expression glues its letter to the
@@ -348,7 +352,7 @@ def main():
             print(f"{where}: {kind}{shown}")
     note = "" if site or site_nets else " (no private site list: public addresses are not checked)"
     if hidden:
-        print(f"{hidden} match(es) with the private site list, location withheld; run this with --show locally")
+        print(HIDDEN.format(n=hidden, args=" ".join(sys.argv[1:] + ["--show"])))
     if hits:
         print(f"{hits} finding(s) in {what}{note}; use placeholders, see scripts/qa/check_internal_hosts.py")
         return 1
