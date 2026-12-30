@@ -37,8 +37,8 @@ Request path for public users:
 
 1. Browser loads `https://neuralmimicry.ai`
 2. Frontend calls `https://api.neuralmimicry.ai`
-3. Traffic enters the internal network through `vega.neuralmimicry.ai`
-4. Traffic is routed onward to `spirit.neuralmimicry.ai` and the tenant Kubernetes services
+3. Traffic enters the internal network through the edge proxy
+4. Traffic is routed onward to the cluster gateway and the tenant Kubernetes services
 5. Refiner proxies auth/session/profile/voice-token routes to Customers when the split-service env is configured
 
 Service interactions:
@@ -340,7 +340,7 @@ Core runtime variables:
   - `CUSTOMERS_LEGACY_TOKEN_POLICY` = `warn` (default) or `deny`
   - `CUSTOMERS_LEGACY_TOKEN_GRACE_UNTIL`: ISO-8601 date or date-time after which legacy tokens are refused
   - `CUSTOMERS_REQUIRE_BEARER_PREFIX` (default `true`; `false` is a rollback switch only)
-- `CUSTOMERS_TRUSTED_PROXIES`: comma-separated CIDRs of every proxy hop that appends `X-Forwarded-For`, such as the ingress pod network and vega's address as the ingress sees it. Empty means ignore the header.
+- `CUSTOMERS_TRUSTED_PROXIES`: comma-separated CIDRs of every proxy hop that appends `X-Forwarded-For`, such as the ingress pod network and the edge proxy's address as the ingress sees it. Empty means ignore the header.
 - `CUSTOMERS_LOGIN_MAX_ATTEMPTS`: failed checks per account and client address (default `6`)
 - `CUSTOMERS_LOGIN_ACCOUNT_MAX_ATTEMPTS`: failed checks per account across all addresses (default `20`)
 - `CUSTOMERS_LOGIN_WINDOW_SEC`: throttle window in seconds (default `600`)
@@ -468,7 +468,7 @@ This release fixes IDPAY-G03, G05, G06, G07 and G08 from the 2026-11-29 estate a
    - Accounts in `CUSTOMERS_BOOTSTRAP_SERVICE_ACCOUNTS` are marked internal on the same start.
    - Service accounts that an admin created through the API stay `internal_service: false`. If one of them must keep calling internal routes, recreate it as an admin with `"internal_service": true`.
 3. **Users sign in again once.** Cookies issued before this release carry no server-side session id and are rejected. Bearer access tokens and orchestrator tokens are not affected.
-4. **Set `CUSTOMERS_TRUSTED_PROXIES`** to the proxy hops in front of Customers: the ingress-nginx pod CIDR, and vega if the ingress appends its address. Until it is set, every request appears to come from the ingress pod. Per-address throttling then behaves as per account, which is safe but coarse.
+4. **Set `CUSTOMERS_TRUSTED_PROXIES`** to the proxy hops in front of Customers: the ingress-nginx pod CIDR, and the edge proxy if the ingress appends its address. Until it is set, every request appears to come from the ingress pod. Per-address throttling then behaves as per account, which is safe but coarse.
 5. **Set `CUSTOMERS_MFA_ENCRYPTION_KEY`** to a new Fernet key, generated and stored as a secret. Existing enrolments keep working through the legacy key and move to the new key as users sign in.
    - Before rotating `CUSTOMERS_SECRET_KEY`, add its old value to `CUSTOMERS_MFA_LEGACY_SECRET_KEYS`. Otherwise users who have not signed in since the MFA key was set will get `mfa_unavailable`.
 6. **Bootstrap no longer re-enables anything:**

@@ -168,7 +168,7 @@ def test_g05_forwarded_for_rotation_is_ignored_without_trusted_proxies(monkeypat
     ]
     assert codes[:6] == [401] * 6
     assert set(codes[6:]) == {429}
-    blocked = client.post("/api/login", json={"username": "bob", "password": PW}, headers={"X-Forwarded-For": "10.9.9.9"})
+    blocked = client.post("/api/login", json={"username": "bob", "password": PW}, headers={"X-Forwarded-For": "192.0.2.99"})
     assert blocked.status_code == 429
 
 
@@ -190,7 +190,7 @@ def test_g05_account_limit_holds_behind_a_trusted_proxy(monkeypatch, tmp_path):
     assert codes[:12] == [401] * 12
     assert set(codes[12:]) == {429}
     assert client.post(
-        "/api/login", json={"username": "bob", "password": PW}, headers={"X-Forwarded-For": "10.9.9.9"}
+        "/api/login", json={"username": "bob", "password": PW}, headers={"X-Forwarded-For": "192.0.2.99"}
     ).status_code == 429
     # Other accounts are unaffected.
     assert _login(app.test_client(), "alice", ADMIN_PW).status_code == 200
