@@ -713,7 +713,9 @@ def _oidc_maybe_enrich_claims(
         payload = response.json()
     except Exception:
         return claims
-    if isinstance(payload, dict):
+    # Use the answer only when it is about the person the ID token names.
+    subject = claims.get("sub")
+    if isinstance(payload, dict) and isinstance(subject, str) and subject and payload.get("sub") == subject:
         claims.update(payload)
     return claims
 
