@@ -166,7 +166,7 @@ jobs:
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # The production Continuum nodes include arm64 hosts (qc01 and Spirit).
+      # The production Continuum nodes include arm64 hosts.
       # Publish both architectures so a release cannot leave those nodes with
       # an image that only schedules on amd64.
       - name: Set up QEMU
