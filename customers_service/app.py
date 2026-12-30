@@ -2756,10 +2756,12 @@ def create_app() -> Flask:
         password = str((validated or {}).get("password") or "")
         email = (validated or {}).get("email")
         try:
-            store.users.create_user(username, password, role="admin", email=email or None)
+            store.users.create_first_admin(username, password, email=email or None)
         except ValueError as exc:
             if str(exc) == "principal_username_conflict":
                 return _reserved_username_error()
+            if str(exc) == "setup_not_allowed":
+                return jsonify({"error": "setup_not_allowed"}), 409
             raise
         workspace_payload = _maybe_provision_workspace(username, payload)
         _finalize_login(
@@ -2794,13 +2796,13 @@ def create_app() -> Flask:
         username = str((validated or {}).get("username") or "").strip()
         password = str((validated or {}).get("password") or "")
         email = str((validated or {}).get("email") or "").strip()
-        if store.users.get_user(username):
-            return jsonify({"error": "user_exists", "details": "That username is already in use."}), 409
         try:
             store.users.create_user(username, password, role="user", email=email)
         except ValueError as exc:
             if str(exc) == "principal_username_conflict":
                 return _reserved_username_error()
+            if str(exc) == "user_exists":
+                return jsonify({"error": "user_exists", "details": "That username is already in use."}), 409
             raise
         workspace_payload = _maybe_provision_workspace(username, payload)
         _finalize_login(
@@ -3632,7 +3634,13 @@ def create_app() -> Flask:
         else:
             if not password:
                 return jsonify({"error": "password_required"}), 400
-            _store().users.create_user(username, password, role=role, email=email or None)
+            try:
+                _store().users.create_user(username, password, role=role, email=email or None)
+            except ValueError as exc:
+                if str(exc) != "user_exists":
+                    raise
+                # Somebody took the name just now. The administrator can look and decide.
+                return jsonify({"error": "user_exists", "details": "That username is already in use."}), 409
             _record_sensitive_change(username, "temporary_password", requires_password_change=True)
             status_code = 201
         user_entry = _store().users.get_user(username) or {"username": username, "role": role, "email": email or None}

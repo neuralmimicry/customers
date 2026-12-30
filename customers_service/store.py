@@ -789,11 +789,43 @@ class PostgresUserStore:
             return
         if self.has_users():
             return
-        self.create_user(admin_user, admin_pass, role="admin", email=admin_email)
+        try:
+            self.create_first_admin(admin_user, admin_pass, email=admin_email)
+        except ValueError as exc:
+            if str(exc) != "setup_not_allowed":
+                raise
+            return  # Another instance was faster.
         from .account_policy import sensitive_change_metadata
         self.set_metadata(admin_user, sensitive_change_metadata(self.get_metadata(admin_user) or {}, "temporary_password", requires_password_change=True))
 
+    @staticmethod
+    def _insert_local_user(conn: Any, username: str, password_hash: str, role: str, email: Optional[str]) -> None:
+        created = conn.execute(
+            """
+            INSERT INTO nm_users (
+                username,
+                password_hash,
+                role,
+                email,
+                external,
+                provider,
+                subject,
+                created_at,
+                updated_at,
+                metadata
+            ) VALUES (%s, %s, %s, %s, FALSE, NULL, NULL, NOW(), NOW(), '{}'::jsonb)
+            ON CONFLICT (username) DO NOTHING
+            RETURNING username
+            """,
+            (username, password_hash, role, email),
+        ).fetchone()
+        if created:
+            return
+        existing = conn.execute("SELECT provider FROM nm_users WHERE username = %s", (username,)).fetchone()
+        raise ValueError("principal_username_conflict" if _service_account_conflict(existing) else "user_exists")
+
     def create_user(self, username: str, password: str, role: str = "user", email: Optional[str] = None) -> None:
+        """Create a local account. An existing account is never replaced."""
         username = str(username or "").strip()
         if not username:
             raise ValueError("username is required")
@@ -801,17 +833,40 @@ class PostgresUserStore:
         password_hash = generate_password_hash(password)
         with self.store.pool.connection() as conn:
             with conn.transaction():
+                self._insert_local_user(conn, username, password_hash, role_value, email)
+
+    def create_first_admin(self, username: str, password: str, email: Optional[str] = None) -> None:
+        """Create the administrator of an empty installation, once."""
+        username = str(username or "").strip()
+        if not username:
+            raise ValueError("username is required")
+        password_hash = generate_password_hash(password)
+        with self.store.pool.connection() as conn:
+            with conn.transaction():
+                # Nobody else can add an account between the check and the insert.
+                conn.execute("LOCK TABLE nm_users IN SHARE ROW EXCLUSIVE MODE")
                 existing = conn.execute(
-                    """
-                    SELECT provider
-                    FROM nm_users
-                    WHERE username = %s
-                    """,
-                    (username,),
+                    "SELECT 1 AS found FROM nm_users WHERE COALESCE(provider, '') <> %s LIMIT 1",
+                    (SERVICE_ACCOUNT_PROVIDER,),
                 ).fetchone()
-                if _service_account_conflict(existing):
-                    raise ValueError("principal_username_conflict")
-                conn.execute(
+                if existing:
+                    raise ValueError("setup_not_allowed")
+                self._insert_local_user(conn, username, password_hash, "admin", email)
+
+    def replace_user(self, username: str, password: str, role: str = "user", email: Optional[str] = None) -> None:
+        """Create a local account, or overwrite an existing one on purpose.
+
+        For operators who manage the accounts themselves. Never call it for a
+        request from somebody who only claims the name.
+        """
+        username = str(username or "").strip()
+        if not username:
+            raise ValueError("username is required")
+        role_value = _normalize_user_role(role)
+        password_hash = generate_password_hash(password)
+        with self.store.pool.connection() as conn:
+            with conn.transaction():
+                written = conn.execute(
                     """
                     INSERT INTO nm_users (
                         username,
@@ -833,9 +888,13 @@ class PostgresUserStore:
                         provider = NULL,
                         subject = NULL,
                         updated_at = NOW()
+                    WHERE COALESCE(nm_users.provider, '') <> %s
+                    RETURNING username
                     """,
-                    (username, password_hash, role_value, email),
-                )
+                    (username, password_hash, role_value, email, SERVICE_ACCOUNT_PROVIDER),
+                ).fetchone()
+                if not written:
+                    raise ValueError("principal_username_conflict")
 
     def upsert_external_user(
         self,
@@ -3472,30 +3531,67 @@ class FileUserStore:
         ).strip() or None
         if not admin_user or not admin_pass or self.has_users():
             return
-        self.create_user(admin_user, admin_pass, role="admin", email=admin_email)
+        try:
+            self.create_first_admin(admin_user, admin_pass, email=admin_email)
+        except ValueError as exc:
+            if str(exc) != "setup_not_allowed":
+                raise
+            return  # Another instance was faster.
         from .account_policy import sensitive_change_metadata
         self.set_metadata(admin_user, sensitive_change_metadata(self.get_metadata(admin_user) or {}, "temporary_password", requires_password_change=True))
 
+    def _write_local_user(self, username: str, password_hash: str, role: str, email: Optional[str]) -> None:
+        if _service_account_conflict(self.get_user(username)):
+            raise ValueError("principal_username_conflict")
+        now = _timestamp(dt.datetime.now(UTC))
+        self.data[username] = {
+            "password_hash": password_hash,
+            "role": role,
+            "email": email,
+            "external": False,
+            "provider": None,
+            "subject": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        self._write()
+
     def create_user(self, username: str, password: str, role: str = "user", email: Optional[str] = None) -> None:
+        """Create a local account. An existing account is never replaced."""
         username = str(username or "").strip()
         if not username:
             raise ValueError("username is required")
         role_value = _normalize_user_role(role)
-        now = _timestamp(dt.datetime.now(UTC))
+        password_hash = generate_password_hash(password)
         with self.lock:
-            if _service_account_conflict(self.get_user(username)):
-                raise ValueError("principal_username_conflict")
-            self.data[username] = {
-                "password_hash": generate_password_hash(password),
-                "role": role_value,
-                "email": email,
-                "external": False,
-                "provider": None,
-                "subject": None,
-                "created_at": now,
-                "updated_at": now,
-            }
-            self._write()
+            if username in self.data and not _service_account_conflict(self.get_user(username)):
+                raise ValueError("user_exists")
+            self._write_local_user(username, password_hash, role_value, email)
+
+    def create_first_admin(self, username: str, password: str, email: Optional[str] = None) -> None:
+        """Create the administrator of an empty installation, once."""
+        username = str(username or "").strip()
+        if not username:
+            raise ValueError("username is required")
+        password_hash = generate_password_hash(password)
+        with self.lock:
+            if self.has_users():
+                raise ValueError("setup_not_allowed")
+            self._write_local_user(username, password_hash, "admin", email)
+
+    def replace_user(self, username: str, password: str, role: str = "user", email: Optional[str] = None) -> None:
+        """Create a local account, or overwrite an existing one on purpose.
+
+        For operators who manage the accounts themselves. Never call it for a
+        request from somebody who only claims the name.
+        """
+        username = str(username or "").strip()
+        if not username:
+            raise ValueError("username is required")
+        role_value = _normalize_user_role(role)
+        password_hash = generate_password_hash(password)
+        with self.lock:
+            self._write_local_user(username, password_hash, role_value, email)
 
     def upsert_external_user(
         self,
