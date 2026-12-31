@@ -280,6 +280,11 @@ SCHEMA_STATEMENTS: Sequence[str] = (
     CREATE INDEX IF NOT EXISTS nm_token_ledger_lookup_idx
         ON nm_token_ledger_entries (scope, account_id, ts DESC, id DESC)
     """,
+    # A subject is unique only within its issuer, so the two are kept together.
+    """
+    ALTER TABLE nm_users
+        ADD COLUMN IF NOT EXISTS issuer TEXT
+    """,
 )
 
 
@@ -302,6 +307,29 @@ def _is_service_account_provider(entry: Optional[Dict[str, Any]]) -> bool:
 
 def _service_account_conflict(entry: Optional[Dict[str, Any]]) -> bool:
     return _is_service_account_provider(entry)
+
+
+def _same_external_identity(
+    entry: Optional[Dict[str, Any]],
+    *,
+    provider: str,
+    issuer: Optional[str],
+    subject: str,
+) -> bool:
+    """Whether a stored account is the external identity a sign-in names.
+
+    All three values must be stored and must match exactly.
+    """
+    if not isinstance(entry, dict) or entry.get("external") is not True:
+        return False
+    wanted = {"provider": provider, "issuer": issuer, "subject": subject}
+    return all(isinstance(value, str) and value and entry.get(key) == value for key, value in wanted.items())
+
+
+def _require_external_identity(provider: str, issuer: Optional[str], subject: Optional[str]) -> None:
+    """Service accounts are made here and have no issuer; every other provider has one."""
+    if not provider or not subject or not (issuer or provider == SERVICE_ACCOUNT_PROVIDER):
+        raise ValueError("external_identity_incomplete")
 
 
 def _service_account_group_keys(payload: Dict[str, Any]) -> List[str]:
@@ -886,6 +914,7 @@ class PostgresUserStore:
                         email = COALESCE(EXCLUDED.email, nm_users.email),
                         external = FALSE,
                         provider = NULL,
+                        issuer = NULL,
                         subject = NULL,
                         updated_at = NOW()
                     WHERE COALESCE(nm_users.provider, '') <> %s
@@ -903,25 +932,18 @@ class PostgresUserStore:
         role: str = "user",
         email: Optional[str] = None,
         provider: str = "oidc",
+        issuer: Optional[str] = None,
         subject: Optional[str] = None,
     ) -> None:
+        """Create the account, or update it if it already is this external identity."""
         username = str(username or "").strip()
         if not username:
             return
+        _require_external_identity(provider, issuer, subject)
         role_value = _normalize_user_role(role)
         with self.store.pool.connection() as conn:
             with conn.transaction():
-                existing = conn.execute(
-                    """
-                    SELECT provider
-                    FROM nm_users
-                    WHERE username = %s
-                    """,
-                    (username,),
-                ).fetchone()
-                if _service_account_conflict(existing):
-                    raise ValueError("principal_username_conflict")
-                conn.execute(
+                created = conn.execute(
                     """
                     INSERT INTO nm_users (
                         username,
@@ -930,20 +952,42 @@ class PostgresUserStore:
                         email,
                         external,
                         provider,
+                        issuer,
                         subject,
                         created_at,
                         updated_at,
                         metadata
-                    ) VALUES (%s, NULL, %s, %s, TRUE, %s, %s, NOW(), NOW(), '{}'::jsonb)
-                    ON CONFLICT (username) DO UPDATE
-                    SET role = EXCLUDED.role,
-                        email = COALESCE(EXCLUDED.email, nm_users.email),
-                        external = TRUE,
-                        provider = COALESCE(EXCLUDED.provider, nm_users.provider),
-                        subject = COALESCE(EXCLUDED.subject, nm_users.subject),
-                        updated_at = NOW()
+                    ) VALUES (%s, NULL, %s, %s, TRUE, %s, %s, %s, NOW(), NOW(), '{}'::jsonb)
+                    ON CONFLICT (username) DO NOTHING
+                    RETURNING username
                     """,
-                    (username, role_value, email, provider or None, subject),
+                    (username, role_value, email, provider, issuer, subject),
+                ).fetchone()
+                if created:
+                    return
+                # The row stays locked until the update is committed.
+                existing = conn.execute(
+                    """
+                    SELECT external, provider, issuer, subject
+                    FROM nm_users
+                    WHERE username = %s
+                    FOR UPDATE
+                    """,
+                    (username,),
+                ).fetchone()
+                if _service_account_conflict(existing):
+                    raise ValueError("principal_username_conflict")
+                if not _same_external_identity(existing, provider=provider, issuer=issuer, subject=subject):
+                    raise ValueError("external_identity_conflict")
+                conn.execute(
+                    """
+                    UPDATE nm_users
+                    SET role = %s,
+                        email = COALESCE(%s, email),
+                        updated_at = NOW()
+                    WHERE username = %s
+                    """,
+                    (role_value, email, username),
                 )
 
     def set_email(self, username: str, email: Optional[str]) -> bool:
@@ -3600,23 +3644,31 @@ class FileUserStore:
         role: str = "user",
         email: Optional[str] = None,
         provider: str = "oidc",
+        issuer: Optional[str] = None,
         subject: Optional[str] = None,
     ) -> None:
+        """Create the account, or update it if it already is this external identity."""
         username = str(username or "").strip()
         if not username:
             return
+        _require_external_identity(provider, issuer, subject)
         role_value = _normalize_user_role(role)
         now = _timestamp(dt.datetime.now(UTC))
         with self.lock:
             if _service_account_conflict(self.get_user(username)):
                 raise ValueError("principal_username_conflict")
+            if username in self.data and not _same_external_identity(
+                self.data[username], provider=provider, issuer=issuer, subject=subject
+            ):
+                raise ValueError("external_identity_conflict")
             entry = self.data.get(username, {})
             entry.setdefault("created_at", now)
             entry["updated_at"] = now
             entry["role"] = role_value
             entry["email"] = email
             entry["external"] = True
-            entry["provider"] = provider or "oidc"
+            entry["provider"] = provider
+            entry["issuer"] = issuer
             entry["subject"] = subject
             self.data[username] = entry
             self._write()

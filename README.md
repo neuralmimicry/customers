@@ -381,6 +381,15 @@ OIDC and SSO:
 - `CUSTOMERS_SSO_REDIS_URL`
 - `CUSTOMERS_SSO_REDIS_PREFIX`
 
+The first OIDC sign-in creates the account. From then on the account belongs to
+the issuer and subject it was created with. A sign-in with the same name and any
+other identity changes nothing: the API answers 409 `account_conflict`, the
+browser returns to the login page, and the service log gets an `audit:` line.
+
+`CUSTOMERS_OIDC_ADMIN_DOMAINS` applies to the `email` claim, and only when the
+provider also sends `email_verified`. For a provider that does not send it, use
+`CUSTOMERS_OIDC_ADMIN_GROUPS`.
+
 Audit integration:
 
 - `CUSTOMERS_CHAIN_API_BASE`

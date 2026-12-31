@@ -1,4 +1,4 @@
-"""The OIDC sign-in accepts a token only if every configured claim is in it.
+"""The OIDC sign-in: which tokens it accepts, and which account they open.
 
 The provider is a stand-in: RSA keys made for the test run, served through the
 two HTTP helpers the service uses. No request leaves the process.
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -124,6 +125,7 @@ def build_client(provider, monkeypatch, tmp_path):
             "CUSTOMERS_AUTH_MODE": "mixed",
             "CUSTOMERS_OIDC_ISSUER": ISSUER,
             "CUSTOMERS_OIDC_CLIENT_ID": CLIENT_ID,
+            "CUSTOMERS_OIDC_USERNAME_CLAIM": "preferred_username",
         }
         settings.update(changes)
         for name, value in settings.items():
@@ -182,6 +184,9 @@ def test_complete_token_signs_in(build_client, provider, changes):
         pytest.param({"exp": True}, id="expiry true"),
         pytest.param({"exp": float("nan")}, id="expiry NaN"),
         pytest.param({"exp": int(time.time()) - 3600}, id="expired"),
+        pytest.param({"sub": MISSING}, id="no subject"),
+        pytest.param({"sub": ""}, id="empty subject"),
+        pytest.param({"sub": 1}, id="subject not text"),
     ],
 )
 def test_incomplete_or_wrong_claim_is_refused(build_client, provider, changes):
@@ -315,3 +320,185 @@ def test_extra_parameters_cannot_replace_our_own(build_client, provider):
     sent = _start_login(build_client(CUSTOMERS_OIDC_EXTRA_PARAMS=f"prompt=login,{extras}"))
     assert sent["prompt"] == "login"
     assert sorted(name for name in own if sent.get(name) in (None, "replaced")) == []
+
+
+def _store(client):
+    return client.application.extensions["nm_store"]
+
+
+def _account(client, name):
+    """Everything stored about the account that a sign-in could change."""
+    store = _store(client)
+    if hasattr(store, "pool"):
+        with store.pool.connection() as conn:
+            row = conn.execute("SELECT * FROM nm_users WHERE username = %s", (name,)).fetchone()
+        return dict(row) if row else None
+    entry = store.users.data.get(name)
+    return dict(entry) if entry else None
+
+
+def _identity(account):
+    return tuple(account[key] for key in ("external", "provider", "issuer", "subject"))
+
+
+def test_same_person_gets_the_same_account(build_client, provider):
+    client = build_client(CUSTOMERS_OIDC_ADMIN_GROUPS="operators")
+    assert _exchange(client, provider.sign(preferred_username="alex")).status_code == 200
+    first = _account(client, "alex")
+    assert _identity(first) == (True, "oidc", ISSUER, "subject-1")
+    assert first["role"] == "user"
+    token = provider.sign(preferred_username="alex", iss=f"{ISSUER}/", groups=["operators"], email="new@example.test")
+    assert _exchange(client, token).status_code == 200
+    second = _account(client, "alex")
+    assert _identity(second) == _identity(first)
+    assert (second["role"], second["email"]) == ("admin", "new@example.test")
+    assert second["created_at"] == first["created_at"]
+
+
+def _local_account(store):
+    store.users.create_user("alex", "Local-Passw0rd-1", role="user", email="local@example.test")
+
+
+def _external_account(**changes):
+    identity = {"provider": "oidc", "issuer": ISSUER, "subject": "subject-1", **changes}
+
+    def create(store):
+        store.users.upsert_external_user("alex", email="other@example.test", **identity)
+
+    return create
+
+
+def _external_account_without(field):
+    """An account as an earlier version stored it."""
+
+    def create(store):
+        _external_account()(store)
+        if hasattr(store, "pool"):
+            with store.pool.connection() as conn:
+                conn.execute(f"UPDATE nm_users SET {field} = NULL WHERE username = 'alex'")
+        else:
+            store.users.data["alex"][field] = None
+
+    return create
+
+
+other_accounts = pytest.mark.parametrize(
+    "create",
+    [
+        pytest.param(_local_account, id="local account"),
+        pytest.param(_external_account(subject="subject-2"), id="another subject"),
+        pytest.param(_external_account(subject="SUBJECT-1"), id="subject in other case"),
+        pytest.param(_external_account(issuer="https://other.example.test"), id="another issuer"),
+        pytest.param(_external_account(provider="other"), id="another provider"),
+        pytest.param(_external_account_without("subject"), id="no stored subject"),
+        pytest.param(_external_account_without("issuer"), id="no stored issuer"),
+    ],
+)
+
+
+@other_accounts
+def test_exchange_does_not_open_another_account(build_client, provider, caplog, create):
+    client = build_client(CUSTOMERS_OIDC_ADMIN_GROUPS="operators")
+    create(_store(client))
+    before = _account(client, "alex")
+    response = _exchange(client, provider.sign(preferred_username="alex", groups=["operators"]))
+    assert (response.status_code, response.get_json()) == (409, {"error": "account_conflict"})
+    assert _signed_in(client) is False
+    assert _account(client, "alex") == before
+    entries = [record.getMessage() for record in caplog.records if record.getMessage().startswith("audit:")]
+    assert len(entries) == 1
+    assert "source=api_oidc_exchange reason=external_identity_conflict user='alex'" in entries[0]
+
+
+@other_accounts
+def test_callback_does_not_open_another_account(build_client, provider, caplog, create):
+    client = build_client(CUSTOMERS_OIDC_ADMIN_GROUPS="operators")
+    create(_store(client))
+    before = _account(client, "alex")
+    sent = _start_login(client)
+    provider.id_token = provider.sign(nonce=sent["nonce"], preferred_username="alex", groups=["operators"])
+    assert _callback(client, sent["state"]) is False
+    assert _account(client, "alex") == before
+    entries = [record.getMessage() for record in caplog.records if record.getMessage().startswith("audit:")]
+    assert len(entries) == 1
+    assert "source=oidc_callback reason=external_identity_conflict user='alex'" in entries[0]
+
+
+def test_two_first_sign_ins_for_one_name(build_client):
+    """Whoever is second is refused, however close together the two are."""
+    store = _store(build_client())
+    for attempt in range(20):
+        name = f"person-{attempt}"
+        start = threading.Barrier(2)
+        results = {}
+
+        def sign_in(subject, name=name, start=start, results=results):
+            start.wait(timeout=10)
+            try:
+                store.users.upsert_external_user(name, provider="oidc", issuer=ISSUER, subject=subject)
+                results[subject] = "created"
+            except ValueError as exc:
+                results[subject] = str(exc)
+
+        threads = [threading.Thread(target=sign_in, args=(subject,)) for subject in ("subject-1", "subject-2")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert sorted(results.values()) == ["created", "external_identity_conflict"]
+        winner = next(subject for subject, result in results.items() if result == "created")
+        assert store.users.get_user(name)["subject"] == winner
+
+
+@pytest.mark.parametrize("missing", ["issuer", "subject"])
+def test_store_needs_the_whole_identity(build_client, missing):
+    client = build_client()
+    with pytest.raises(ValueError, match="external_identity_incomplete"):
+        _external_account(**{missing: ""})(_store(client))
+    assert _account(client, "alex") is None
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        pytest.param({"email_verified": True}, "admin", id="verified"),
+        pytest.param({"email_verified": "true"}, "admin", id="verified, as text"),
+        pytest.param({}, "user", id="claim missing"),
+        pytest.param({"email_verified": False}, "user", id="not verified"),
+        pytest.param({"email_verified": "false"}, "user", id="not verified, as text"),
+        pytest.param({"email_verified": 1}, "user", id="number"),
+        pytest.param({"email_verified": True, "email": "person@other.test"}, "user", id="another domain"),
+        pytest.param({"groups": ["operators"]}, "admin", id="admin group"),
+    ],
+)
+def test_admin_domain_needs_a_verified_address(build_client, provider, changes, expected):
+    client = build_client(CUSTOMERS_OIDC_ADMIN_DOMAINS="example.test", CUSTOMERS_OIDC_ADMIN_GROUPS="operators")
+    assert _exchange(client, provider.sign(preferred_username="alex", **changes)).status_code == 200
+    assert _signed_in(client) is True
+    assert _account(client, "alex")["role"] == expected
+
+
+def test_admin_domain_reads_the_standard_address(build_client, provider):
+    client = build_client(CUSTOMERS_OIDC_ADMIN_DOMAINS="example.test", CUSTOMERS_OIDC_EMAIL_CLAIM="mail")
+    token = provider.sign(
+        preferred_username="alex", mail="person@example.test", email="person@other.test", email_verified=True
+    )
+    assert _exchange(client, token).status_code == 200
+    assert _account(client, "alex")["role"] == "user"
+
+
+@pytest.mark.parametrize(
+    ("userinfo", "expected"),
+    [
+        pytest.param({"email": "person@example.test"}, "user", id="new address"),
+        pytest.param({"email": "person@example.test", "email_verified": True}, "admin", id="new address, verified"),
+        pytest.param({"name": "Person"}, "user", id="no address"),
+    ],
+)
+def test_verified_address_from_userinfo(build_client, provider, userinfo, expected):
+    client = build_client(CUSTOMERS_OIDC_ADMIN_DOMAINS="example.test", CUSTOMERS_OIDC_USE_USERINFO="1")
+    provider.userinfo = {"sub": "subject-1", **userinfo}
+    token = provider.sign(preferred_username="alex", email="person@other.test", email_verified=True)
+    response = client.post("/api/oidc/exchange", json={"id_token": token, "access_token": "access-1"})
+    assert response.status_code == 200, response.get_json()
+    assert _account(client, "alex")["role"] == expected

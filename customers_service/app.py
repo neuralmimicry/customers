@@ -601,7 +601,7 @@ def _refresh_jwk(kid: Any, *, config: Optional[Dict[str, Any]]) -> Optional[Dict
 
 
 def _require_oidc_claims(payload: Dict[str, Any], *, settings: Settings, nonce: Optional[str]) -> None:
-    """Refuse a token unless it names this issuer and audience and has not expired.
+    """Refuse a token unless it names this issuer, this audience and a subject and has not expired.
 
     A missing claim, a claim of the wrong type and a missing setting are all
     refused. ``nonce`` is ``None`` when the caller did not start the login here.
@@ -621,6 +621,9 @@ def _require_oidc_claims(payload: Dict[str, Any], *, settings: Settings, nonce: 
     # Written so that NaN, which Python's JSON parser accepts, is refused too.
     if not (time.time() - settings.oidc_jwt_leeway <= exp < float("inf")):
         raise RuntimeError("oidc_token_expired")
+    subject = payload.get("sub")
+    if not isinstance(subject, str) or not subject:
+        raise RuntimeError("oidc_subject_missing")
     if nonce is not None and (not nonce or payload.get("nonce") != nonce):
         raise RuntimeError("oidc_nonce_mismatch")
 
@@ -716,6 +719,9 @@ def _oidc_maybe_enrich_claims(
     # Use the answer only when it is about the person the ID token names.
     subject = claims.get("sub")
     if isinstance(payload, dict) and isinstance(subject, str) and subject and payload.get("sub") == subject:
+        if payload.get("email", claims.get("email")) != claims.get("email"):
+            # ``email_verified`` in the ID token is about the address in the ID token.
+            claims.pop("email_verified", None)
         claims.update(payload)
     return claims
 
@@ -755,8 +761,11 @@ def _oidc_is_redirect_allowed(redirect_uri: str) -> bool:
 
 def _oidc_role_from_claims(claims: Dict[str, Any]) -> str:
     settings = _settings()
-    email = claims.get(settings.oidc_email_claim) or claims.get("email")
-    if isinstance(email, str) and settings.oidc_admin_domains:
+    # The provider's ``email_verified`` is about the standard ``email`` claim.
+    # Some providers send it as text.
+    email = claims.get("email")
+    verified = claims.get("email_verified")
+    if isinstance(email, str) and (verified is True or verified == "true") and settings.oidc_admin_domains:
         domain = email.rsplit("@", 1)[-1].lower() if "@" in email else ""
         if domain and domain in {item.lower() for item in settings.oidc_admin_domains}:
             return "admin"
@@ -771,6 +780,21 @@ def _oidc_role_from_claims(claims: Dict[str, Any]) -> str:
         if any(item.lower() in wanted for item in group_values):
             return "admin"
     return "user"
+
+
+def _log_refused_oidc_sign_in(username: str, *, source: str, reason: str) -> None:
+    """Audit entry for a refused sign-in.
+
+    It goes to the service log: a login event in the ledger would count as a
+    login of the account.
+    """
+    logger.warning(
+        "audit: oidc sign-in refused source=%s reason=%s user=%r client=%s",
+        source,
+        reason,
+        username,
+        _client_ip() or "-",
+    )
 
 
 def _oidc_username_from_claims(claims: Dict[str, Any]) -> Optional[str]:
@@ -2713,10 +2737,20 @@ def create_app() -> Flask:
         role = _oidc_role_from_claims(claims)
         subject = claims.get("sub") if isinstance(claims.get("sub"), str) else None
         try:
-            store.users.upsert_external_user(username, role=role, email=email, provider="oidc", subject=subject)
+            store.users.upsert_external_user(
+                username,
+                role=role,
+                email=email,
+                provider="oidc",
+                issuer=settings.oidc_issuer.rstrip("/"),
+                subject=subject,
+            )
         except ValueError as exc:
             if str(exc) == "principal_username_conflict":
                 logger.warning("oidc principal %s collides with reserved service-account username", username)
+                return redirect(url_for("login"))
+            if str(exc) == "external_identity_conflict":
+                _log_refused_oidc_sign_in(username, source="oidc_callback", reason=str(exc))
                 return redirect(url_for("login"))
             raise
         _finalize_login(
@@ -2920,10 +2954,20 @@ def create_app() -> Flask:
         role = _oidc_role_from_claims(claims)
         subject = claims.get("sub") if isinstance(claims.get("sub"), str) else None
         try:
-            store.users.upsert_external_user(username, role=role, email=email, provider="oidc", subject=subject)
+            store.users.upsert_external_user(
+                username,
+                role=role,
+                email=email,
+                provider="oidc",
+                issuer=settings.oidc_issuer.rstrip("/"),
+                subject=subject,
+            )
         except ValueError as exc:
             if str(exc) == "principal_username_conflict":
                 return jsonify({"error": "reserved_username"}), 409
+            if str(exc) == "external_identity_conflict":
+                _log_refused_oidc_sign_in(username, source="api_oidc_exchange", reason=str(exc))
+                return jsonify({"error": "account_conflict"}), 409
             raise
         _finalize_login(
             username,
