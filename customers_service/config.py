@@ -7,6 +7,13 @@ from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version as package_version
 from typing import Dict, List, Optional
 
+from .identity_assertion import (
+    DEFAULT_TTL_SECONDS as ASSERTION_DEFAULT_TTL_SECONDS,
+    MAX_TTL_SECONDS as ASSERTION_MAX_TTL_SECONDS,
+    AssertionConfigError,
+    parse_keys as parse_assertion_keys,
+)
+
 
 def env_first(*names: str, default: str = "") -> str:
     for name in names:
@@ -223,6 +230,13 @@ class Settings:
     # Accept only "Authorization: Bearer <token>". Turning this off is a
     # rollback switch that also accepts a bare token value.
     require_bearer_prefix: bool = True
+    # HMAC keys (key id -> secret) for the X-Auth-Request-Assertion a
+    # service-scoped /api/authz/nginx answer carries; empty turns it off. The
+    # active key signs; services verify with every listed key, so a new key is
+    # added everywhere before it becomes active (identity_assertion.py).
+    authz_assertion_keys: Dict[str, str] = field(default_factory=dict)
+    authz_assertion_active_key_id: str = ""
+    authz_assertion_ttl_seconds: int = 60
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -296,6 +310,19 @@ class Settings:
                 raise RuntimeError(
                     "CUSTOMERS_LEGACY_TOKEN_GRACE_UNTIL must be an ISO-8601 date or date-time"
                 ) from exc
+
+        try:
+            authz_assertion_keys = parse_assertion_keys(env_first("CUSTOMERS_AUTHZ_ASSERTION_KEYS", default=""))
+        except AssertionConfigError as exc:
+            raise RuntimeError(f"CUSTOMERS_AUTHZ_ASSERTION_KEYS: {exc}") from exc
+        authz_assertion_active_key_id = env_first("CUSTOMERS_AUTHZ_ASSERTION_ACTIVE_KEY_ID", default="")
+        if authz_assertion_keys and not authz_assertion_active_key_id:
+            authz_assertion_active_key_id = next(iter(authz_assertion_keys))
+        if authz_assertion_active_key_id and authz_assertion_active_key_id not in authz_assertion_keys:
+            raise RuntimeError("CUSTOMERS_AUTHZ_ASSERTION_ACTIVE_KEY_ID names no key in CUSTOMERS_AUTHZ_ASSERTION_KEYS")
+        authz_assertion_ttl = env_duration("CUSTOMERS_AUTHZ_ASSERTION_TTL", default=ASSERTION_DEFAULT_TTL_SECONDS)
+        if authz_assertion_ttl < 1 or authz_assertion_ttl > ASSERTION_MAX_TTL_SECONDS:
+            raise RuntimeError(f"CUSTOMERS_AUTHZ_ASSERTION_TTL must be 1-{ASSERTION_MAX_TTL_SECONDS} seconds")
 
         return cls(
             service_name=env_first("CUSTOMERS_SERVICE_NAME", default="customers"),
@@ -379,4 +406,7 @@ class Settings:
             legacy_token_policy=legacy_token_policy,
             legacy_token_grace_until=legacy_token_grace_until,
             require_bearer_prefix=env_bool("CUSTOMERS_REQUIRE_BEARER_PREFIX", default=True),
+            authz_assertion_keys=authz_assertion_keys,
+            authz_assertion_active_key_id=authz_assertion_active_key_id,
+            authz_assertion_ttl_seconds=authz_assertion_ttl,
         )

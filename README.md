@@ -348,6 +348,23 @@ Core runtime variables:
 - `CUSTOMERS_MFA_ENCRYPTION_KEY`: comma-separated Fernet keys for TOTP secrets, primary first. Generate one with `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`.
 - `CUSTOMERS_MFA_LEGACY_SECRET_KEYS`: previous `CUSTOMERS_SECRET_KEY` values, decrypt-only, for enrolments made before the dedicated key
 - `CUSTOMERS_RESERVED_SERVICE_KEYS`: service keys only admins may bind service accounts to (default `refiner,billing,customers,nmchain,aarnn,conductor,continuum,gail,tracey`, plus the app-token names)
+- `CUSTOMERS_AUTHZ_ASSERTION_KEYS`: comma-separated `<key id>:<master secret>` pairs (ids of 1-32 letters, digits, `_` or `-`; secrets of 32 characters or more). When set, a service-scoped `/api/authz/nginx` answer (`?service=<key>`) also carries `X-Auth-Request-Assertion`, described below. Empty (the default) turns it off. A malformed value stops the service at start-up.
+- `CUSTOMERS_AUTHZ_ASSERTION_ACTIVE_KEY_ID`: the key id that signs (default: the first listed)
+- `CUSTOMERS_AUTHZ_ASSERTION_TTL`: assertion lifetime, 1-300 seconds (default `60`)
+
+### Identity assertions for services behind an ingress
+
+An ingress forwards `X-Auth-Request-User` from the auth-url answer, but a service that trusts that header alone also trusts anything that reaches it without passing the ingress. With `CUSTOMERS_AUTHZ_ASSERTION_KEYS` set, a successful service-scoped answer adds:
+
+```
+X-Auth-Request-Assertion: v1.<kid>.<payload>.<mac>
+```
+
+- `payload` is unpadded base64url JSON `{"sub", "aud", "lvl", "iat", "exp"}`: the user, the requested service key (the audience), the requested level, and the issue and expiry times in Unix seconds.
+- `mac` is unpadded base64url HMAC-SHA256 over `v1.<kid>.<payload>`. Its key is the audience key, `derive_service_key(master, audience)`: unpadded base64url HMAC-SHA256 of `customers-authz-assertion/v1/<audience>` under the master secret of `<kid>`. Give each service only its own audience key, never the master, so a key read out of one service cannot mint assertions for another.
+- A service lists the header in the ingress's `auth-response-headers`, so the ingress overwrites any value a client sends. It then checks the MAC in constant time, its own service key as `aud`, the level it needs, and the times within a clock-skew bound (30 s in the reference verifier). A captured assertion can be replayed only until it expires.
+- `customers_service.identity_assertion.verify` is the reference verifier.
+- To rotate without refusals: give every service the new audience key next to the old one, add the new id to `CUSTOMERS_AUTHZ_ASSERTION_KEYS`, make it `CUSTOMERS_AUTHZ_ASSERTION_ACTIVE_KEY_ID`, then remove the old id everywhere once the lifetime plus the skew has passed.
 
 Database configuration:
 
